@@ -17,6 +17,7 @@
 #include <QScrollArea>
 #include <QFrame>
 #include <QTimer>
+#include <QDockWidget>
 #include <QSignalBlocker>
 
 #include <cstring>
@@ -31,6 +32,10 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-audio-router", "zh-CN")
 
 static obs_data_t *g_config = nullptr;
 static const char *kConfig = "config.json";
+
+/* 面板开/关状态：由用户点关闭或从菜单勾选引起，OBS 退出时不参与统计 */
+static bool g_dock_open = true;
+static bool g_shutting_down = false;
 
 static void save_config()
 {
@@ -49,6 +54,7 @@ static void save_config()
 	}
 	obs_data_set_array(g_config, "tracks", tracks);
 	obs_data_set_int(g_config, "prefill", AudioRouter::instance().prefillMs());
+	obs_data_set_bool(g_config, "dock_open", g_dock_open);
 	obs_data_array_release(tracks);
 
 	char *path = obs_module_config_path(kConfig);
@@ -341,16 +347,31 @@ static void createDock()
 	g_dock = new RouterDock(nullptr);
 	obs_frontend_add_dock_by_id("obs_audio_router_dock", "音频路由", g_dock);
 
-	/* OBS 会记住停靠面板上次是关着的，这里强制显示一次，免得每次手动打开 */
+	/* 上次是开着才显示、上次关着就不显示；永远是"停靠"或"不显示"，
+	   绝不出现浮动小窗 */
 	QTimer::singleShot(300, []() {
-		if (!g_dock)
+		if (!g_dock || !g_config)
 			return;
-		g_dock->setVisible(true);
-		QWidget *p = g_dock->parentWidget();
-		if (p)
-			p->show();
-		if (p && p->parentWidget())
-			p->parentWidget()->show();
+		if (obs_data_has_user_value(g_config, "dock_open"))
+			g_dock_open = obs_data_get_bool(g_config, "dock_open");
+		QWidget *pw = g_dock->parentWidget();
+		QDockWidget *dw = qobject_cast<QDockWidget *>(pw);
+		if (!dw)
+			return;
+		if (g_dock_open)
+			dw->show();
+		else
+			dw->hide();
+		/* 用户之后手动关/开，立刻记下来 */
+		QObject::connect(dw, &QDockWidget::visibilityChanged, dw,
+				 [](bool v) {
+					 if (g_shutting_down)
+						 return;
+					 if (g_dock_open == v)
+						 return;
+					 g_dock_open = v;
+					 save_config();
+				 });
 	});
 }
 
@@ -358,6 +379,9 @@ static void on_frontend(enum obs_frontend_event ev, void *data)
 {
 	UNUSED_PARAMETER(data);
 	switch (ev) {
+	case OBS_FRONTEND_EVENT_EXIT:
+		g_shutting_down = true;
+		break;
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		createDock();
 		load_tracks();
