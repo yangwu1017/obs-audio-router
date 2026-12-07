@@ -22,7 +22,7 @@ public:
 	void push(const float *interleaved, size_t frames);
 	/* 播放线程调用：取走最多 frames 帧，返回实际写入帧数 */
 	size_t pull(float *dst, size_t frames);
-	void setDevice(const std::string &deviceId);
+	bool setDevice(const std::string &deviceId);
 	void setEnabled(bool e);
 	bool enabled() const { return enabled_.load(); }
 	std::string deviceId() const;
@@ -57,4 +57,5 @@ private:
 };
 
 /* 轨道音频回调（OBS 公开接口 obs_add_raw_audio_callback） */
-void route_audio_callback(void *param, size_t mix_idx, const struct audio_data *data);
+void route_audio_callback(void *param, size_t mix_idx, struct audio_data *data);
+//（注：内容由AI生成）

@@ -4,6 +4,7 @@
 #include <obs-frontend-api.h>
 #include <util/bmem.h>
 #include <util/platform.h>
+#include <util/threading.h>
 
 #include <QWidget>
 #include <QVBoxLayout>
@@ -27,7 +28,7 @@
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-audio-router", "zh-CN")
 
-#define LOG(fmt, ...) obs_log(LOG_INFO, "[音频路由] " fmt, ##__VA_ARGS__)
+#define LOG(fmt, ...) blog(LOG_INFO, "[音频路由] " fmt, ##__VA_ARGS__)
 
 /* ========================= 全局源 + 热键 ========================= */
 
@@ -93,7 +94,7 @@ static void ensure_source_hotkey(const std::string &uuid, const std::string &nam
 	std::string hk_name = "audio_router_open_" + uuid;
 	std::string desc = "全局音频【" + name + "】开/关";
 	obs_hotkey_id id =
-		obs_hotkey_register_frontend(hk_name.c_str(), desc.c_str(), on_source_hotkey);
+		obs_hotkey_register_frontend(hk_name.c_str(), desc.c_str(), on_source_hotkey, nullptr);
 	if (id == OBS_INVALID_HOTKEY_ID)
 		return;
 	g_src_hks[uuid] = id;
@@ -648,3 +649,4 @@ void obs_module_unload(void)
 		g_config = nullptr;
 	}
 }
+//（注：内容由AI生成）

@@ -7,6 +7,7 @@
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -20,6 +21,18 @@ template<typename T> static void release_com(T *&p)
 		p->Release();
 		p = nullptr;
 	}
+}
+
+static std::wstring u2w(const std::string &s)
+{
+	if (s.empty())
+		return {};
+	int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+	if (n <= 1)
+		return {};
+	std::wstring w((size_t)n - 1, L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+	return w;
 }
 
 static std::string w2u(const wchar_t *w)
@@ -123,7 +136,10 @@ bool WasapiRender::openDevice()
 	if (device_id_.empty())
 		hr = enumr_->GetDefaultAudioEndpoint(eRender, eConsole, &device_);
 	else
-		hr = enumr_->GetDevice(device_id_.c_str(), &device_);
+	{
+		std::wstring wid = u2w(device_id_);
+		hr = enumr_->GetDevice(wid.c_str(), &device_);
+	}
 	if (FAILED(hr) || !device_)
 		return false;
 
@@ -141,7 +157,7 @@ bool WasapiRender::openDevice()
 
 	hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
 				 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-				 200000, 0, wfx_, nullptr, nullptr);
+				 200000, 0, wfx_, nullptr);
 	if (FAILED(hr))
 		return false;
 	if (FAILED(client_->SetEventHandle(event_)))
@@ -326,7 +342,7 @@ bool TrackChain::setDevice(const std::string &deviceId)
 static std::vector<float> g_scratch;
 static std::mutex g_scratch_mutex;
 
-void route_audio_callback(void *param, size_t mix_idx, const struct audio_data *data)
+void route_audio_callback(void *param, size_t mix_idx, struct audio_data *data)
 {
 	(void)mix_idx;
 	TrackChain *chain = static_cast<TrackChain *>(param);
@@ -422,3 +438,4 @@ std::vector<AudioDevice> AudioRouter::enumerateDevices()
 #endif
 	return out;
 }
+//（注：内容由AI生成）
