@@ -38,18 +38,16 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-audio-router", "zh-CN")
 
 /* ========================= 全局源 + 热键 ========================= */
 
-/* 单个全局源的直采输出：源音频 -> 自己的 TrackChain -> 自选设备 */
+/* 单个全局源：保持活跃 + 把源音频按其在混音器里勾的轨道注入轨道输出链 */
 struct GlobalOut {
 	std::string uuid;
-	std::string device;
-	std::shared_ptr<TrackChain> chain;
+	std::atomic<int> mixers{1}; /* bit0 = 轨道1 */
 	std::atomic<bool> in_scene{false}; /* 该源在当前场景里：交给混音输出，避免双份 */
 };
 
 struct GlobalEntry {
 	std::string uuid;
 	std::string name;
-	std::string device;
 	obs_weak_source_t *weak = nullptr;
 	bool active = false;
 };
@@ -140,7 +138,7 @@ static void register_all_source_hotkeys()
 		nullptr);
 }
 
-/* ========================= 全局源直采输出 ========================= */
+/* ========================= 全局源：保活 + 注入轨道 ========================= */
 
 struct FindCtx {
 	obs_source_t *target;
@@ -158,7 +156,7 @@ static bool find_item_cb(obs_scene_t *scene, obs_source_t *source, void *param)
 	return true;
 }
 
-/* 这个源是否在当前程序场景里（在的话混音已经会输出它，直采要跳过避免双份） */
+/* 这个源是否在当前程序场景里（在的话混音本来就会输出它，注入时要跳过避免双份） */
 static bool src_in_current_scene(obs_source_t *src)
 {
 	obs_source_t *scene_src = obs_frontend_get_current_scene();
@@ -175,6 +173,45 @@ static bool src_in_current_scene(obs_source_t *src)
 	return found;
 }
 
+/* 读该源在混音器里勾选的轨道（场景项私有设置 mixers，bit0 = 轨道 1） */
+static int find_source_mixers(obs_source_t *src)
+{
+	const char *name = obs_source_get_name(src);
+	if (!name || !*name)
+		return 1;
+	obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	int mixers = 0;
+	for (size_t i = 0; i < scenes.sources.num && !mixers; ++i) {
+		obs_scene_t *sc = obs_scene_from_source(scenes.sources.array[i]);
+		if (!sc)
+			continue;
+		obs_sceneitem_t *item = obs_scene_find_source(sc, name);
+		if (!item)
+			continue;
+		obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+		int m = (int)obs_data_get_int(ps, "mixers");
+		obs_data_release(ps);
+		if (m)
+			mixers = m;
+	}
+	obs_frontend_source_list_free(&scenes);
+	return mixers ? mixers : 1;
+}
+
+static std::string mixers_text(int m)
+{
+	std::string out;
+	for (int t = 0; t < 6; ++t) {
+		if (m & (1 << t)) {
+			if (!out.empty())
+				out += "、";
+			out += "轨道" + std::to_string(t + 1);
+		}
+	}
+	return out.empty() ? "无" : out;
+}
+
 static void refresh_skip_flags()
 {
 	std::vector<std::shared_ptr<GlobalOut>> outs;
@@ -188,30 +225,28 @@ static void refresh_skip_flags()
 		if (!src)
 			continue;
 		o->in_scene.store(src_in_current_scene(src));
+		o->mixers.store(find_source_mixers(src));
 		obs_source_release(src);
 	}
 }
 
-/* 源音频回调：直接把源音频写进它自己的输出设备 */
+/* 源音频回调：把源音频按它在混音器里勾的轨道，注入对应轨道的输出链 */
 static void global_audio_cb(void *param, obs_source_t *source, const struct audio_data *audio,
 			    bool muted)
 {
 	UNUSED_PARAMETER(source);
 	auto *out = static_cast<GlobalOut *>(param);
-	if (!out || !out->chain || !out->chain->enabled())
-		return;
-	if (muted || !audio || !audio->frames || !audio->data[0])
+	if (!out || muted || !audio || !audio->frames || !audio->data[0])
 		return;
 	if (out->in_scene.load())
-		return;
+		return; /* 在自己场景里：混音已经在放它，不重复注入 */
 
 	static thread_local std::vector<float> buf;
 	const size_t frames = audio->frames;
 	const int spk = audio->speakers > 0 ? audio->speakers : 1;
 	buf.resize(frames * 2);
 	const float *c0 = reinterpret_cast<const float *>(audio->data[0]);
-	const float *c1 = audio->data[1] ? reinterpret_cast<const float *>(audio->data[1])
-					 : (spk >= 2 ? nullptr : c0);
+	const float *c1 = audio->data[1] ? reinterpret_cast<const float *>(audio->data[1]) : nullptr;
 	float peak = 0.f;
 	for (size_t i = 0; i < frames; ++i) {
 		const float l = c0[i];
@@ -223,7 +258,17 @@ static void global_audio_cb(void *param, obs_source_t *source, const struct audi
 		if (fabsf(r) > peak)
 			peak = fabsf(r);
 	}
-	out->chain->push(buf.data(), frames);
+
+	int feed = 0;
+	for (int t = 0; t < 6; ++t) {
+		if (!(out->mixers.load() & (1 << t)))
+			continue;
+		TrackChain &ch = AudioRouter::instance().track(t);
+		if (!ch.enabled())
+			continue;
+		ch.push(buf.data(), frames);
+		++feed;
+	}
 
 	static thread_local uint64_t last_log = 0;
 	static thread_local float peak_acc = 0.f;
@@ -232,19 +277,10 @@ static void global_audio_cb(void *param, obs_source_t *source, const struct audi
 	uint64_t now = os_gettime_ns();
 	if (now - last_log > 3000000000ULL) {
 		last_log = now;
-		blog(LOG_INFO, "[音频路由] 全局直采 %s：%d 帧，峰值 %.3f，写入设备",
-		     out->uuid.c_str(), (int)frames, peak_acc);
+		blog(LOG_INFO, "[音频路由] 全局源 %s：%d 帧 峰值 %.3f 注入 %d 条轨道链",
+		     out->uuid.c_str(), (int)frames, (double)peak_acc, feed);
 		peak_acc = 0.f;
 	}
-}
-
-static std::string global_device_of(const std::string &uuid)
-{
-	std::lock_guard<std::recursive_mutex> lk(g_mutex);
-	for (auto &e : g_globals)
-		if (e.uuid == uuid)
-			return e.device;
-	return std::string();
 }
 
 static void out_start(const std::string &uuid)
@@ -260,19 +296,15 @@ static void out_start(const std::string &uuid)
 
 	auto out = std::make_shared<GlobalOut>();
 	out->uuid = uuid;
-	out->device = global_device_of(uuid);
-	out->chain = std::make_shared<TrackChain>();
-	out->chain->setDevice(out->device);
-	if (!out->device.empty())
-		out->chain->setEnabled(true);
+	out->mixers.store(find_source_mixers(src));
 	out->in_scene.store(src_in_current_scene(src));
 	{
 		std::lock_guard<std::recursive_mutex> lk(g_mutex);
 		g_outs[uuid] = out;
 	}
 	obs_source_add_audio_capture_callback(src, global_audio_cb, out.get());
-	blog(LOG_INFO, "[音频路由] 全局直采启动：%s -> %s", obs_source_get_name(src),
-	     out->device.empty() ? "(未选设备)" : out->device.c_str());
+	blog(LOG_INFO, "[音频路由] 全局源启用：%s，混音器轨道 = %s", obs_source_get_name(src),
+	     mixers_text(out->mixers.load()).c_str());
 	obs_source_release(src);
 }
 
@@ -291,32 +323,8 @@ static void out_stop(const std::string &uuid)
 			g_outs.erase(it);
 		}
 	}
-	if (keep) {
-		keep->chain->setEnabled(false);
-		keep->chain->stop();
-	}
 	if (src)
 		obs_source_release(src);
-}
-
-/* 改设备：重建输出链 */
-static void global_set_device(const std::string &uuid, const std::string &dev)
-{
-	bool was_active = false;
-	{
-		std::lock_guard<std::recursive_mutex> lk(g_mutex);
-		for (auto &e : g_globals) {
-			if (e.uuid == uuid) {
-				e.device = dev;
-				was_active = e.active;
-				break;
-			}
-		}
-	}
-	if (was_active) {
-		out_stop(uuid);
-		out_start(uuid);
-	}
 }
 
 /* ========================= 全局源状态 ========================= */
@@ -489,7 +497,6 @@ static void save_config()
 	for (auto &e : g_globals) {
 		obs_data_t *o = obs_data_create();
 		obs_data_set_string(o, "uuid", e.uuid.c_str());
-		obs_data_set_string(o, "device", e.device.c_str());
 		obs_data_set_bool(o, "active", e.active);
 		obs_data_array_push_back(gl, o);
 		obs_data_release(o);
@@ -564,7 +571,6 @@ static void load_globals()
 	for (size_t i = 0; i < obs_data_array_count(arr); ++i) {
 		obs_data_t *o = obs_data_array_item(arr, i);
 		std::string uuid = obs_data_get_string(o, "uuid");
-		std::string device = obs_data_get_string(o, "device");
 		bool active = obs_data_get_bool(o, "active");
 		obs_source_t *src = obs_get_source_by_uuid(uuid.c_str());
 		if (src) {
@@ -572,7 +578,6 @@ static void load_globals()
 			GlobalEntry e;
 			e.uuid = uuid;
 			e.name = name;
-			e.device = device;
 			e.weak = obs_source_get_weak_source(src);
 			e.active = active;
 			obs_source_release(src);
@@ -656,7 +661,7 @@ void RouterDock::build()
 	auto *title = new QLabel("音频路由", content);
 	title->setObjectName("title");
 	root->addWidget(title);
-	auto *sub = new QLabel("轨道输出 · 全局音频源   v1.0.9", content);
+	auto *sub = new QLabel("轨道输出 · 全局音频源   v1.1.0", content);
 	sub->setObjectName("sub");
 	root->addWidget(sub);
 
@@ -711,7 +716,7 @@ void RouterDock::build()
 	list_->setMinimumHeight(72);
 	root->addWidget(list_);
 
-	auto *hint = new QLabel(QString::fromUtf8("全局源自己选输出设备，勾「全局」即直采输出；音量/静音仍由 OBS 混音器控制"), content);
+	auto *hint = new QLabel(QString::fromUtf8("全局源按其混音器勾选的轨道注入输出，切场景不断音；音量/静音仍由 OBS 混音器控制"), content);
 	hint->setObjectName("hint");
 	hint->setWordWrap(true);
 	root->addWidget(hint);
@@ -773,18 +778,6 @@ void RouterDock::refreshDevices()
 	}
 }
 
-static void fill_dev_combo(QComboBox *c, const std::string &cur)
-{
-	QSignalBlocker b(c);
-	c->clear();
-	c->addItem("未选择设备", QString());
-	for (auto &d : AudioRouter::instance().enumerateDevices())
-		c->addItem(QString::fromStdString(d.name), QString::fromStdString(d.id));
-	QString keep = QString::fromStdString(cur);
-	int idx = keep.isEmpty() ? 0 : c->findData(keep);
-	c->setCurrentIndex(idx >= 0 ? idx : 0);
-}
-
 void RouterDock::refreshGlobals()
 {
 	if (!list_)
@@ -808,11 +801,6 @@ void RouterDock::refreshGlobals()
 				QSignalBlocker b(chk);
 				chk->setChecked(copy[i].active);
 			}
-			if (auto *dev = w->findChild<QComboBox *>("dev")) {
-				/* 只在设备不一致时重建，避免打断用户正在展开的下拉 */
-				if (dev->currentData().toString().toStdString() != copy[i].device)
-					fill_dev_combo(dev, copy[i].device);
-			}
 		}
 		return;
 	}
@@ -830,19 +818,6 @@ void RouterDock::refreshGlobals()
 		auto *name = new QLabel(QString::fromStdString(e.name), row);
 		name->setStyleSheet("color:#dcdce3;font-size:12px;");
 		h->addWidget(name, 1);
-
-		auto *dev = new QComboBox(row);
-		dev->setObjectName("dev");
-		dev->setMinimumWidth(96);
-		dev->setMaximumWidth(150);
-		fill_dev_combo(dev, e.device);
-		h->addWidget(dev);
-		connect(dev, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-			[uuid = e.uuid, dev](int idx) {
-				std::string id = dev->itemData(idx).toString().toStdString();
-				global_set_device(uuid, id);
-				save_config();
-			});
 
 		auto *chk = new QCheckBox("全局", row);
 		chk->setObjectName("chk");
@@ -902,14 +877,7 @@ void RouterDock::addGlobalByDialog()
 		return;
 	for (auto &c : cand) {
 		if (c.first == sel) {
-			std::string uuid = c.second.toStdString();
-			global_enable(uuid);
-			std::string dev = global_device_of(uuid);
-			if (dev.empty()) {
-				auto devs = AudioRouter::instance().enumerateDevices();
-				if (!devs.empty())
-					global_set_device(uuid, devs.front().id);
-			}
+			global_enable(c.second.toStdString());
 			break;
 		}
 	}
@@ -965,7 +933,7 @@ bool obs_module_load(void)
 
 	AudioRouter::instance().start();
 	obs_frontend_add_event_callback(on_frontend, nullptr);
-	blog(LOG_INFO, "[音频路由] 版本 v1.0.9 已加载");
+	blog(LOG_INFO, "[音频路由] 版本 v1.1.0 已加载");
 	return true;
 }
 

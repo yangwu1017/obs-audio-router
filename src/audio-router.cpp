@@ -238,7 +238,7 @@ void WasapiRender::threadMain()
 	const double ratio = 48000.0 / (double)rate;
 
 	std::vector<float> src;
-	const size_t prefill = (size_t)(rate / 16); /* 约 60ms 预填充 */
+	const size_t prefill = (size_t)(rate / 50); /* 约 20ms 预填充，与监听同量级 */
 	{
 		int guard = 0;
 		while (!stop_flag_.load() && owner_->available() < prefill && guard++ < 300)
