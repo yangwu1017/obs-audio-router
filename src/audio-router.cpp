@@ -326,12 +326,19 @@ void WasapiRender::threadMain()
 		size_t level = owner_->available();
 		if (level > cap) {
 			const size_t excess = level - target;
-			owner_->dropOld(excess);
-			over_drop += excess;
+			/* 每次最多丢 10ms，分几轮收回去；一次性抽掉上百毫秒会听成"咔" */
+			const size_t step_max = (size_t)(mix_rate / 100);
+			const size_t drop_now =
+				excess > step_max ? step_max : excess;
+			owner_->dropOld(drop_now);
+			over_drop += drop_now;
 			fade_in_ = 64;
-			blog(LOG_INFO,
-			     "[音频路由] 水位 %dms 过高，一次回落到 %dms（丢 %d 帧）",
-			     (int)(level * 1000 / mix_rate), cur_lvl_ms, (int)excess);
+			static thread_local int warn_win = 0;
+			if (++warn_win % 4 == 1)
+				blog(LOG_INFO,
+				     "[音频路由] 水位 %dms 过高，分次回落到 %dms（本次丢 %d 帧）",
+				     (int)(level * 1000 / mix_rate), cur_lvl_ms,
+				     (int)drop_now);
 			level = owner_->available();
 		}
 
@@ -355,7 +362,7 @@ void WasapiRender::threadMain()
 		}
 		/* 丢帧/补帧都会在块边界造成波形硬切，听感就是"咔/滋滋"。
 		   发生补偿时用 16 个样本线性交叉淡化，把接缝抹平 */
-		const UINT32 xfade = ((level > hi || backfill > 0) && have_last_) ? 16 : 0;
+		const UINT32 xfade = ((level > hi || backfill > 0) && have_last_) ? 64 : 0;
 		const size_t got = owner_->pull(src.data(), want);
 		/* 只有连“计划要取的量”都拿不到，才算真的欠载（补帧区不算）；
 		   启动填充阶段同样不计 */

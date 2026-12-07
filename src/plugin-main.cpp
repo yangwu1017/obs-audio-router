@@ -374,6 +374,10 @@ static bool createDock()
 					  ? dw->windowHandle()->screen()->availableGeometry()
 					  : QRect(0, 0, 1920, 1080);
 			dw->move(g.center() - QPoint(dw->width() / 2, dw->height() / 2));
+			/* 轻微改一次尺寸，让 Qt 重新走一遍浮动窗的布局；
+			   否则第一次会压在 OBS 上且拖不动（手动拖一次尺寸就正常） */
+			dw->resize(dw->width(), dw->height() + 1);
+			dw->resize(dw->width(), dw->height() - 1);
 		});
 	}
 	return true;
