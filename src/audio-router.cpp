@@ -18,6 +18,9 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
 
+/* OBS 全局音频采样率，start() 时读取，用来判断设备是否可比特级直通 */
+static int g_mix_rate = 48000;
+
 template<typename T> static void release_com(T *&p)
 {
 	if (p) {
@@ -217,6 +220,8 @@ void WasapiRender::threadMain()
 	ready_ = true;
 
 	const UINT32 rate = wfx_->nSamplesPerSec ? wfx_->nSamplesPerSec : 48000;
+	/* 本轨道在 OBS 里实际拿到的帧率（等于 OBS 的全局音频采样率） */
+	const UINT32 mix_rate = (UINT32)(g_mix_rate > 0 ? g_mix_rate : 48000);
 	const bool is_float =
 		(wfx_->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
 		(wfx_->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
@@ -235,10 +240,10 @@ void WasapiRender::threadMain()
 	}
 	if (valid_bits <= 0)
 		valid_bits = container * 8;
-	const double ratio = 48000.0 / (double)rate;
+	const double ratio = (double)mix_rate / (double)rate;
 
 	std::vector<float> src;
-	const size_t prefill = (size_t)(rate / 50); /* 约 20ms 预填充，与监听同量级 */
+	const size_t prefill = (size_t)(mix_rate / 25); /* 约 40ms 预填充，与监听同量级 */
 	{
 		int guard = 0;
 		while (!stop_flag_.load() && owner_->available() < prefill && guard++ < 300)
@@ -258,22 +263,25 @@ void WasapiRender::threadMain()
 		if (FAILED(render_->GetBuffer(avail, &buf)) || !buf)
 			break;
 
-		const bool passthru = (rate == 48000);
+		/* 设备率与 OBS 混音率一致就完全直通（48k/44.1k/96k 都一样，比特级无损） */
+		const bool passthru = (rate == mix_rate);
 		const size_t need_src = passthru
 						? (size_t)avail
 						: (size_t)std::ceil((avail + 2) * ratio) + 4;
 
 		/* pull() 取的是交织立体声，每帧 2 个 float，按 2 倍分配 */
-		src.resize(need_src * 2 + 8);
-		/* 积压过多（时钟漂移）只回落到 ~60ms 水位，减少一次丢太多造成的爆音 */
-		const size_t keep_low = (size_t)(rate / 16);
-		if (owner_->available() > (size_t)(rate / 3)) {
-			const size_t excess = owner_->available() - keep_low;
-			owner_->dropOld(excess);
-			over_drop += excess;
-			fade_in_ = 64; /* 丢帧后 64 帧渐入，避免硬切爆音 */
+		src.resize((need_src + 2) * 2);
+
+		/* 时钟漂移补偿：只在水位超出 ±20ms 时每块多丢 1 帧（约 0.1%），
+		   比一次性丢一大段平滑得多，长期也不会漂到爆 */
+		const size_t target = (size_t)(mix_rate / 25); /* 目标 40ms */
+		const size_t hi = target + (size_t)(mix_rate / 100); /* 超 10ms 才补偿 */
+		size_t want = need_src;
+		if (owner_->available() > hi) {
+			want = need_src + 1;
+			++over_drop;
 		}
-		const size_t got = owner_->pull(src.data(), need_src);
+		const size_t got = owner_->pull(src.data(), want);
 		if (got < need_src)
 			under_frames += (need_src - got);
 
@@ -383,7 +391,7 @@ void WasapiRender::threadMain()
 			last_stat_ = now;
 			blog(LOG_INFO,
 			     "[音频路由] 设备侧：缓冲 %.0fms 欠载 %d 帧 丢帧 %d 峰值 %.2f 削波 %d 帧",
-			     (double)owner_->available() * 1000.0 / (double)rate,
+			     (double)owner_->available() * 1000.0 / (double)mix_rate,
 			     (int)under_frames, (int)over_drop, (double)peak_out_,
 			     (int)clip_frames_);
 			under_frames = 0;
@@ -559,9 +567,14 @@ void AudioRouter::start()
 {
 	if (started_)
 		return;
+	/* 跟随 OBS 的全局音频采样率（48k / 44.1k 都可），不再写死 48k */
+	const audio_output_info *ai = audio_output_get_info();
+	g_mix_rate = (ai && ai->samples_per_sec > 0) ? (int)ai->samples_per_sec : 48000;
+	blog(LOG_INFO, "[音频路由] OBS 混音采样率：%d Hz", g_mix_rate);
+
 	struct audio_convert_info conv = {};
 	conv.format = AUDIO_FORMAT_FLOAT_PLANAR;
-	conv.samples_per_sec = 48000;
+	conv.samples_per_sec = (unsigned int)g_mix_rate;
 	conv.speakers = SPEAKERS_STEREO;
 	for (size_t i = 0; i < 6; ++i)
 		obs_add_raw_audio_callback(i, &conv, route_audio_callback, &tracks_[i]);
