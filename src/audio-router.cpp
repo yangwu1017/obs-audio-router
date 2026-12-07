@@ -1,5 +1,8 @@
 #include "audio-router.hpp"
 
+#include <obs-module.h>
+#include <util/platform.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -352,6 +355,16 @@ void route_audio_callback(void *param, size_t mix_idx, struct audio_data *data)
 	const size_t frames = data->frames;
 	if (!frames || !data->data[0])
 		return;
+	if (chain->enabled()) {
+		static uint64_t last_log[6] = {};
+		uint64_t now = os_gettime_ns();
+		const size_t mi = mix_idx < 6 ? mix_idx : 0;
+		if (now - last_log[mi] > 3000000000ULL) {
+			last_log[mi] = now;
+			blog(LOG_INFO, "[音频路由] 轨道 %d 收到 %d 帧", (int)mi + 1,
+			     (int)frames);
+		}
+	}
 	std::lock_guard<std::mutex> lk(g_scratch_mutex);
 	g_scratch.resize(frames * 2);
 	const float *l = reinterpret_cast<const float *>(data->data[0]);

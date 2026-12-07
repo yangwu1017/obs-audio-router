@@ -4,6 +4,7 @@
 #include <obs-frontend-api.h>
 #include <util/bmem.h>
 #include <util/platform.h>
+#include <util/dstr.h>
 #include <util/threading.h>
 
 #include <QWidget>
@@ -14,6 +15,8 @@
 #include <QCheckBox>
 #include <QPushButton>
 #include <QListWidget>
+#include <QScrollArea>
+#include <QFrame>
 #include <QAbstractItemView>
 #include <QInputDialog>
 #include <QMessageBox>
@@ -284,7 +287,16 @@ static void save_config()
 
 	char *path = obs_module_config_path(kConfig);
 	if (path) {
+		struct dstr dir = {0};
+		dstr_copy(&dir, path);
+		char *slash = strrchr(dir.array, '/');
+		if (slash) {
+			dstr_left(&dir, (size_t)(slash - dir.array));
+			os_mkdirs(dir.array);
+		}
+		dstr_free(&dir);
 		obs_data_save_json_safe(g_config, path, "tmp", "bak");
+		blog(LOG_INFO, "[音频路由] 配置已保存：%s", path);
 		bfree(path);
 	}
 }
@@ -387,37 +399,51 @@ void RouterDock::build()
 {
 	setObjectName("routerDock");
 	setStyleSheet(kStyle);
-	setMinimumWidth(340);
+	setMinimumWidth(320);
 
-	auto *root = new QVBoxLayout(this);
+	auto *outer = new QVBoxLayout(this);
+	outer->setContentsMargins(0, 0, 0, 0);
+	outer->setSpacing(0);
+
+	auto *scroll = new QScrollArea(this);
+	scroll->setWidgetResizable(true);
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setStyleSheet("QScrollArea{background:#1e1e24;border:0;}");
+	scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	auto *content = new QWidget(scroll);
+	content->setObjectName("routerDock");
+	scroll->setWidget(content);
+	outer->addWidget(scroll);
+
+	auto *root = new QVBoxLayout(content);
 	root->setContentsMargins(14, 12, 14, 12);
 	root->setSpacing(8);
 
-	auto *title = new QLabel("音频路由", this);
+	auto *title = new QLabel("音频路由", content);
 	title->setObjectName("title");
 	root->addWidget(title);
-	auto *sub = new QLabel("轨道输出 · 全局音频源   v1.0.2", this);
+	auto *sub = new QLabel("轨道输出 · 全局音频源   v1.0.3", content);
 	sub->setObjectName("sub");
 	root->addWidget(sub);
 
-	auto *s1 = new QLabel("轨道输出", this);
+	auto *s1 = new QLabel("轨道输出", content);
 	s1->setObjectName("sec");
 	root->addWidget(s1);
 
 	AudioRouter &router = AudioRouter::instance();
 	for (int i = 0; i < 6; ++i) {
 		auto *row = new QHBoxLayout();
-		auto *lab = new QLabel(QString("轨道 %1").arg(i + 1), this);
+		auto *lab = new QLabel(QString("轨道 %1").arg(i + 1), content);
 		lab->setObjectName("track");
 		lab->setFixedWidth(48);
 		row->addWidget(lab);
 
-		auto *combo = new QComboBox(this);
+		auto *combo = new QComboBox(content);
 		combo->addItem("未选择设备", QString());
 		row->addWidget(combo, 1);
 		combo_[i] = combo;
 
-		auto *chk = new QCheckBox("启用", this);
+		auto *chk = new QCheckBox("启用", content);
 		chk->setChecked(router.track(i).enabled());
 		row->addWidget(chk);
 		enable_[i] = chk;
@@ -441,24 +467,24 @@ void RouterDock::build()
 		});
 	}
 
-	auto *s2 = new QLabel("全局音频源", this);
+	auto *s2 = new QLabel("全局音频源", content);
 	s2->setObjectName("sec");
 	root->addWidget(s2);
 
-	list_ = new QListWidget(this);
+	list_ = new QListWidget(content);
 	list_->setSelectionMode(QAbstractItemView::NoSelection);
 	list_->setFocusPolicy(Qt::NoFocus);
-	list_->setMinimumHeight(90);
+	list_->setMinimumHeight(72);
 	root->addWidget(list_);
 
-	auto *hint = new QLabel("音量/静音仍由 OBS 混音器控制；热键可直接打开某源的全局输出", this);
+	auto *hint = new QLabel("音量/静音仍由 OBS 混音器控制；热键可直接打开某源的全局输出", content);
 	hint->setObjectName("hint");
 	hint->setWordWrap(true);
 	root->addWidget(hint);
 
 	auto *bottom = new QHBoxLayout();
-	auto *refresh = new QPushButton("刷新设备", this);
-	auto *add = new QPushButton("添加源", this);
+	auto *refresh = new QPushButton("刷新设备", content);
+	auto *add = new QPushButton("添加源", content);
 	bottom->addStretch(1);
 	bottom->addWidget(refresh);
 	bottom->addWidget(add);
