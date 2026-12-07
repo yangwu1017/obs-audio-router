@@ -593,7 +593,7 @@ void RouterDock::refreshGlobals()
 		h->addWidget(chk);
 		auto *del = new QPushButton("×", row);
 		del->setObjectName("delBtn");
-		del->setFixedSize(26, 22);
+		del->setFixedSize(24, 20);
 		connect(del, &QPushButton::clicked, this, [uuid = e.uuid]() {
 			global_remove(uuid);
 			if (g_dock)
@@ -601,7 +601,8 @@ void RouterDock::refreshGlobals()
 			save_config();
 		});
 		h->addWidget(del);
-		item->setSizeHint(row->sizeHint());
+		row->setMinimumHeight(34);
+		item->setSizeHint(QSize(0, 34));
 		list_->setItemWidget(item, row);
 	}
 }

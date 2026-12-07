@@ -199,6 +199,12 @@ void WasapiRender::threadMain()
 	const double ratio = 48000.0 / (double)rate;
 
 	std::vector<float> src;
+	const size_t prefill = (size_t)(rate / 16); /* 约 60ms 预填充 */
+	{
+		int guard = 0;
+		while (!stop_flag_.load() && owner_->available() < prefill && guard++ < 300)
+			Sleep(10);
+	}
 
 	while (!stop_flag_.load()) {
 		if (WaitForSingleObject(event_, 20) != WAIT_OBJECT_0)
@@ -216,6 +222,9 @@ void WasapiRender::threadMain()
 		const size_t need_src = (size_t)std::ceil(avail * ratio) + 2;
 		/* pull() 取的是交织立体声，每帧 2 个 float，必须按 2 倍分配 */
 		src.resize(need_src * 2);
+		/* 积压太多（时钟漂移）就丢掉一段，避免越积越多变成回声 */
+		if (owner_->available() > (size_t)(rate / 2))
+			owner_->dropOld(owner_->available() - (size_t)(rate / 8));
 		const size_t got = owner_->pull(src.data(), need_src);
 
 		size_t used = 0;
@@ -286,6 +295,20 @@ size_t TrackChain::pull(float *dst, size_t frames)
 	}
 	filled_ -= n;
 	return n;
+}
+
+size_t TrackChain::available() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return filled_;
+}
+
+void TrackChain::dropOld(size_t frames)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	const size_t n = std::min(frames, filled_);
+	read_pos_ = (read_pos_ + n) % kRingFrames;
+	filled_ -= n;
 }
 
 std::string TrackChain::deviceId() const

@@ -25,6 +25,8 @@ public:
 	bool setDevice(const std::string &deviceId);
 	void setEnabled(bool e);
 	bool enabled() const { return enabled_.load(); }
+	size_t available() const;
+	void dropOld(size_t frames);
 	std::string deviceId() const;
 	void stop();
 
