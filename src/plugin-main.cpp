@@ -244,7 +244,7 @@ static void global_audio_cb(void *param, obs_source_t *source, const struct audi
 
 	static thread_local std::vector<float> buf;
 	const size_t frames = audio->frames;
-	const int spk = (int)audio_format_channels(audio->format);
+	const int spk = audio->data[1] ? 2 : 1; /* 立体声时 data[1] 是右声道平面 */
 	buf.resize(frames * 2);
 	const float *c0 = reinterpret_cast<const float *>(audio->data[0]);
 	const float *c1 = audio->data[1] ? reinterpret_cast<const float *>(audio->data[1]) : nullptr;
