@@ -107,7 +107,6 @@ public:
 	void refreshDevices();
 	void ensureWide();
 
-protected:
 	void showEvent(QShowEvent *e) override
 	{
 		QWidget::showEvent(e);
