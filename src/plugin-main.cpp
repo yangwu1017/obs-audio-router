@@ -55,7 +55,6 @@ static void save_config()
 		obs_data_release(t);
 	}
 	obs_data_set_array(g_config, "tracks", tracks);
-	obs_data_set_int(g_config, "prefill", AudioRouter::instance().prefillMs());
 	obs_data_set_bool(g_config, "panel_init", g_panel_init);
 	obs_data_array_release(tracks);
 
@@ -84,12 +83,6 @@ static void save_config()
 
 static void load_tracks()
 {
-	{
-		int pf = (int)obs_data_get_int(g_config, "prefill");
-		if (pf >= 10 && pf <= 80)
-			AudioRouter::instance().setPrefillMs(pf);
-	}
-
 	obs_data_array_t *arr = obs_data_get_array(g_config, "tracks");
 	if (!arr)
 		return;
@@ -127,7 +120,6 @@ public:
 
 	QComboBox *combo_[6] = {};
 	QCheckBox *enable_[6] = {};
-	QCheckBox *lat_row_[3] = {};
 
 private:
 	void build();
@@ -199,45 +191,6 @@ void RouterDock::build()
 	title->setObjectName("title");
 	root->addWidget(title);
 
-	/* 延时档位：三个互斥勾选，压成一行，越小延迟越低、越容易欠载 */
-	{
-		auto *row = new QHBoxLayout();
-		row->setSpacing(10);
-		auto *lab = new QLabel("延时", content);
-		lab->setObjectName("track");
-		lab->setFixedWidth(42);
-		row->addWidget(lab);
-
-		int cur = AudioRouter::instance().prefillMs();
-		auto *c10 = new QCheckBox("低 10ms", content);
-		auto *c20 = new QCheckBox("中 20ms", content);
-		auto *c40 = new QCheckBox("高 40ms", content);
-		for (auto *c : {c10, c20, c40}) {
-			c->setAutoExclusive(true);
-			row->addWidget(c);
-		}
-		c10->setChecked(cur == 10);
-		c20->setChecked(cur == 20);
-		c40->setChecked(cur == 40);
-		row->addStretch(1);
-		root->addLayout(row);
-
-		for (auto *c : {c10, c20, c40}) {
-			connect(c, &QCheckBox::clicked, this, [this, c]() {
-				int ms = 20;
-				if (c->text().contains("10"))
-					ms = 10;
-				else if (c->text().contains("40"))
-					ms = 40;
-				AudioRouter::instance().setPrefillMs(ms);
-				save_config();
-			});
-		}
-		lat_row_[0] = c10;
-		lat_row_[1] = c20;
-		lat_row_[2] = c40;
-	}
-
 	auto *s1 = new QLabel("轨道输出", content);
 	s1->setObjectName("sec");
 	root->addWidget(s1);
@@ -298,7 +251,6 @@ void RouterDock::build()
 			tick = 0;
 			/* 状态没变化就不写盘，避免频繁写文件 */
 			std::string sig;
-			sig = std::to_string(AudioRouter::instance().prefillMs());
 			for (int i = 0; i < 6; ++i) {
 				sig += "|";
 				sig += AudioRouter::instance().track(i).deviceId();
@@ -392,17 +344,6 @@ static void on_frontend(enum obs_frontend_event ev, void *data)
 		if (!g_dock)
 			createDock();
 		load_tracks();
-		if (g_dock) {
-			int ms = AudioRouter::instance().prefillMs();
-			for (auto *c : g_dock->lat_row_) {
-				if (!c)
-					continue;
-				QSignalBlocker b(c);
-				c->setChecked(ms == 10 ? c == g_dock->lat_row_[0]
-						       : ms == 40 ? c == g_dock->lat_row_[2]
-								  : c == g_dock->lat_row_[1]);
-			}
-		}
 		if (g_dock) {
 			g_dock->refreshDevices();
 			for (int ms : {0, 200, 500, 900})
