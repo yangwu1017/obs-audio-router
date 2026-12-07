@@ -1,5 +1,8 @@
 #pragma once
 
+/* 版本号：每次编译改动都递增，方便在 OBS 日志里确认装的是哪一版 */
+#define AR_VERSION "v1.6.0"
+
 #include <obs.h>
 
 #include <atomic>

@@ -288,7 +288,19 @@ void RouterDock::build()
 		}
 		if (++tick >= 40) {
 			tick = 0;
-			save_config();
+			/* 状态没变化就不写盘，避免频繁写文件 */
+			std::string sig;
+			sig = std::to_string(AudioRouter::instance().prefillMs());
+			for (int i = 0; i < 6; ++i) {
+				sig += "|";
+				sig += AudioRouter::instance().track(i).deviceId();
+				sig += AudioRouter::instance().track(i).enabled() ? "1" : "0";
+			}
+			static std::string last_sig;
+			if (sig != last_sig) {
+				last_sig = sig;
+				save_config();
+			}
 		}
 	});
 	timer->start();
@@ -328,6 +340,18 @@ static void createDock()
 		return;
 	g_dock = new RouterDock(nullptr);
 	obs_frontend_add_dock_by_id("obs_audio_router_dock", "音频路由", g_dock);
+
+	/* OBS 会记住停靠面板上次是关着的，这里强制显示一次，免得每次手动打开 */
+	QTimer::singleShot(300, []() {
+		if (!g_dock)
+			return;
+		g_dock->setVisible(true);
+		QWidget *p = g_dock->parentWidget();
+		if (p)
+			p->show();
+		if (p && p->parentWidget())
+			p->parentWidget()->show();
+	});
 }
 
 static void on_frontend(enum obs_frontend_event ev, void *data)
@@ -372,7 +396,7 @@ bool obs_module_load(void)
 
 	AudioRouter::instance().start();
 	obs_frontend_add_event_callback(on_frontend, nullptr);
-	blog(LOG_INFO, "[音频路由] 版本 v1.5.3 已加载");
+	blog(LOG_INFO, "[音频路由] 版本 " AR_VERSION " 已加载");
 	return true;
 }
 

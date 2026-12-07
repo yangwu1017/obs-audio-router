@@ -178,7 +178,7 @@ bool WasapiRender::openDevice()
 				valid = (int)ex->Samples.wValidBitsPerSample;
 		}
 		blog(LOG_INFO,
-		     "[音频路由] 设备格式：tag=0x%04X 通道=%d %d位(有效%d位) %dHz 块对齐=%d",
+		     "[音频路由] 设备格式（" AR_VERSION "）：tag=0x%04X 通道=%d %d位(有效%d位) %dHz 块对齐=%d",
 		     (unsigned)wfx_->wFormatTag, (int)wfx_->nChannels,
 		     (int)wfx_->wBitsPerSample, valid, (int)wfx_->nSamplesPerSec,
 		     (int)wfx_->nBlockAlign);
@@ -218,14 +218,28 @@ void WasapiRender::threadMain()
 {
 	running_ = true;
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-	if (!openDevice()) {
-		failed_ = true;
-		closeDevice();
-		CoUninitialize();
-		return;
-	}
-	ready_ = true;
 
+	/* 设备打开失败（拔线/休眠/被独占）不退出线程，每 3 秒重试一次，
+	   插回来就自动恢复，不用重启 OBS */
+	int retry_cnt = 0;
+	while (!stop_flag_.load()) {
+		if (!openDevice()) {
+			failed_ = true;
+			closeDevice();
+			ready_ = false;
+			if (stop_flag_.load())
+				break;
+			/* 每 5 次（约 15 秒）提示一次，避免刷屏 */
+			if (++retry_cnt % 5 == 1)
+				blog(LOG_WARNING, "[音频路由] 设备打开失败，3 秒后重试");
+			for (int i = 0; i < 30 && !stop_flag_.load(); ++i)
+				Sleep(100);
+			continue;
+		}
+		failed_ = false;
+		ready_ = true;
+
+	const uint64_t t_start = os_gettime_ns();
 	const UINT32 rate = wfx_->nSamplesPerSec ? wfx_->nSamplesPerSec : 48000;
 	/* 本轨道在 OBS 里实际拿到的帧率（等于 OBS 的全局音频采样率） */
 	const UINT32 mix_rate = (UINT32)(g_mix_rate > 0 ? g_mix_rate : 48000);
@@ -293,6 +307,7 @@ void WasapiRender::threadMain()
 		/* pull() 取的是交织立体声，每帧 2 个 float，按 2 倍分配 */
 		src.resize((need_src + 2) * 2);
 
+		const uint64_t now_pre = os_gettime_ns();
 		/* 水位控制分两级：
 		   1) 精细：超目标 20ms 就每块多丢 1 帧（0.1%），抵消时钟漂移
 		   2) 粗调：涨过目标+120ms 说明精细补偿追不上，一次性回落到目标，
@@ -317,7 +332,7 @@ void WasapiRender::threadMain()
 
 		/* 缓冲几乎见底（<8ms）记一次险情，用来触发自动抬高水位；
 		   这种“差一点就空”的情况原来的欠载计数抓不到，表现就是断音/爆音 */
-		if (!warmed_ && level >= (size_t)(mix_rate / 50))
+		if (!warmed_ && now_pre - t_start > 3000000000ULL)
 			warmed_ = true;
 		if (warmed_ && level < (size_t)(mix_rate / 125))
 			++under_frames;
@@ -448,26 +463,36 @@ void WasapiRender::threadMain()
 		uint64_t now = os_gettime_ns();
 		if (now - last_stat_ > 3000000000ULL) {
 			last_stat_ = now;
-			blog(LOG_INFO,
-			     "[音频路由] 设备侧：缓冲 %.0fms 欠载 %d 帧 丢帧 %d 峰值 %.2f 削波 %d 帧",
-			     (double)owner_->available() * 1000.0 / (double)mix_rate,
-			     (int)under_frames, (int)over_drop, (double)peak_out_,
-			     (int)clip_frames_);
+			const bool anomaly = under_frames > 0 || clip_frames_ > 0;
+			static thread_local int quiet_win = 0;
+			/* 正常时每 12 秒打一行，有险情立刻打，避免刷屏 */
+			if (anomaly || ++quiet_win >= 4) {
+				quiet_win = 0;
+				blog(LOG_INFO,
+				     "[音频路由] 设备侧：缓冲 %.0fms 欠载 %d 帧 丢帧 %d 峰值 %.2f 削波 %d 帧",
+				     (double)owner_->available() * 1000.0 / (double)mix_rate,
+				     (int)under_frames, (int)over_drop, (double)peak_out_,
+				     (int)clip_frames_);
+			}
 			if (under_frames > 0) {
 				clean_win_ = 0;
 				if (g_auto_extra_ms < 40) {
 					g_auto_extra_ms += 10;
 					blog(LOG_INFO,
-					     "[音频路由] 负载偏高（本窗口险情 %d 次），水位自动提到 %dms",
-					     (int)under_frames, g_prefill_ms + g_auto_extra_ms);
+					     "[音频路由] 负载偏高（本窗口险情 %d 次），水位自动提到 %dms（实际延时≈%dms）",
+					     (int)under_frames, g_prefill_ms + g_auto_extra_ms,
+					     g_prefill_ms + g_auto_extra_ms +
+						     (int)(buffer_frames_ * 1000 / rate) + 21);
 				}
 			} else if (++clean_win_ >= 10) {
 				clean_win_ = 0;
 				if (g_auto_extra_ms > 0) {
 					g_auto_extra_ms -= 10;
 					blog(LOG_INFO,
-					     "[音频路由] 负载恢复稳定，水位回落到 %dms",
-					     g_prefill_ms + g_auto_extra_ms);
+					     "[音频路由] 负载恢复稳定，水位回落到 %dms（实际延时≈%dms）",
+					     g_prefill_ms + g_auto_extra_ms,
+					     g_prefill_ms + g_auto_extra_ms +
+						     (int)(buffer_frames_ * 1000 / rate) + 21);
 				}
 			}
 			under_frames = 0;
@@ -477,7 +502,15 @@ void WasapiRender::threadMain()
 		}
 	}
 
-	closeDevice();
+		closeDevice();
+		ready_ = false;
+		if (stop_flag_.load())
+			break;
+		/* 运行中出错（设备被拔/独占/格式变化）：稍等后重新打开 */
+		for (int i = 0; i < 10 && !stop_flag_.load(); ++i)
+			Sleep(100);
+	}
+
 	running_ = false;
 	CoUninitialize();
 }
@@ -632,7 +665,7 @@ void route_audio_callback(void *param, size_t mix_idx, struct audio_data *data)
 		static float peak_acc[6] = {};
 		uint64_t now = os_gettime_ns();
 		if (peak > peak_acc[mi]) peak_acc[mi] = peak;
-		if (now - last_log[mi] > 3000000000ULL) {
+		if (now - last_log[mi] > 15000000000ULL) {
 			last_log[mi] = now;
 			blog(LOG_INFO, "[音频路由] 轨道 %d 收到 %d 帧，峰值 %.3f",
 			     (int)mi + 1, (int)frames, peak_acc[mi]);
