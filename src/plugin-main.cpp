@@ -337,15 +337,20 @@ void RouterDock::refreshDevices()
 
 /* ========================= 生命周期 ========================= */
 
-static void createDock()
+static bool createDock()
 {
 	if (g_dock)
-		return;
+		return true;
+	/* 主窗口还没建好就注册，OBS 会把面板挂成一个没有父窗的怪东西（拖不动、卡住），
+	   所以必须先确认主窗口存在 */
+	if (!obs_frontend_get_main_window())
+		return false;
 	g_dock = new RouterDock(nullptr);
 	obs_frontend_add_dock_by_id("obs_audio_router_dock", "音频路由", g_dock);
 
 	/* 面板的开/关、悬浮位置、尺寸全部交给 OBS 自己记（user.ini 的 DockState），
 	   插件不参与显示逻辑，避免出现浮动小窗、强制停靠之类的副作用 */
+	return true;
 }
 
 static void on_frontend(enum obs_frontend_event ev, void *data)
@@ -390,7 +395,8 @@ bool obs_module_load(void)
 	if (!g_config)
 		g_config = obs_data_create();
 
-	/* 必须在 OBS 还原停靠布局之前注册，否则 open/close/位置都不会被记住 */
+	/* 尽早注册（主窗口已存在时），这样 OBS 才会把面板纳入自己的停靠布局记录；
+	   主窗口还没建好则留给 FINISHED_LOADING 兜底 */
 	createDock();
 
 	AudioRouter::instance().start();
