@@ -22,6 +22,8 @@
 static int g_mix_rate = 48000;
 /* 预填充延时（毫秒），越小延迟越低、越容易欠载 */
 static int g_prefill_ms = 20;
+/* 负载自适应：检测到缓冲见底就自动抬高水位，最多 +40ms */
+static int g_auto_extra_ms = 0;
 
 template<typename T> static void release_com(T *&p)
 {
@@ -113,6 +115,7 @@ private:
 	float peak_out_ = 0.f;
 	size_t clip_frames_ = 0;
 	int fade_in_ = 0;
+	int clean_win_ = 0;
 	size_t over_drop = 0;
 	uint64_t last_stat_ = 0;
 	float last_l_ = 0.f, last_r_ = 0.f;
@@ -189,7 +192,7 @@ bool WasapiRender::openDevice()
 	   不额外抬延迟；太小会欠载，太大白加延迟 */
 	hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
 				 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-				 100000, 0, wfx_, nullptr);
+				 200000, 0, wfx_, nullptr);
 	if (FAILED(hr))
 		return false;
 	if (FAILED(client_->SetEventHandle(event_)))
@@ -248,7 +251,8 @@ void WasapiRender::threadMain()
 	const bool passthru_hint = (rate == mix_rate);
 
 	std::vector<float> src;
-	const size_t prefill = (size_t)((double)mix_rate * g_prefill_ms / 1000.0);
+	const int lvl_ms = g_prefill_ms + g_auto_extra_ms;
+	const size_t prefill = (size_t)((double)mix_rate * lvl_ms / 1000.0);
 	{
 		int guard = 0;
 		while (!stop_flag_.load() && owner_->available() < prefill && guard++ < 300)
@@ -261,7 +265,7 @@ void WasapiRender::threadMain()
 		const int blk_ms = mix_rate ? (int)(1024 * 1000 / mix_rate) : 21;
 		blog(LOG_INFO,
 		     "[音频路由] 轨道固定延时 ≈ %dms（预填充 %d + 设备缓冲 %d + 混音块 %d）%s",
-		     g_prefill_ms + dev_ms + blk_ms, g_prefill_ms, dev_ms, blk_ms,
+		     lvl_ms + dev_ms + blk_ms, lvl_ms, dev_ms, blk_ms,
 		     passthru_hint ? "直通" : "重采样");
 	}
 
@@ -291,7 +295,7 @@ void WasapiRender::threadMain()
 		   1) 精细：超目标 20ms 就每块多丢 1 帧（0.1%），抵消时钟漂移
 		   2) 粗调：涨过目标+120ms 说明精细补偿追不上，一次性回落到目标，
 		      否则延迟会一路涨到几百毫秒（实测涨到过 300ms） */
-		const size_t target = (size_t)((double)mix_rate * g_prefill_ms / 1000.0);
+		const size_t target = (size_t)((double)mix_rate * lvl_ms / 1000.0);
 		const size_t hi = target + (size_t)(mix_rate / 50);
 		const size_t cap = target + (size_t)(mix_rate / 8); /* +125ms */
 
@@ -303,18 +307,30 @@ void WasapiRender::threadMain()
 			fade_in_ = 64;
 			blog(LOG_INFO,
 			     "[音频路由] 水位 %dms 过高，一次回落到 %dms（丢 %d 帧）",
-			     (int)(level * 1000 / mix_rate), g_prefill_ms, (int)excess);
+			     (int)(level * 1000 / mix_rate), lvl_ms, (int)excess);
 			level = owner_->available();
 		}
 
+		/* 缓冲几乎见底（<8ms）记一次险情，用来触发自动抬高水位；
+		   这种“差一点就空”的情况原来的欠载计数抓不到，表现就是断音/爆音 */
+		if (level < (size_t)(mix_rate / 125))
+			++under_frames;
+
+		/* 反向补偿：水位明显低于目标就少取一段、用末样本补上，
+		   避免缓冲一路见底（见底就是断音/爆音） */
 		size_t want = need_src;
+		UINT32 backfill = 0;
 		if (level > hi) {
 			want = need_src + 1;
 			++over_drop;
+		} else if (level + (size_t)(mix_rate / 200) < target && need_src > 64) {
+			backfill = (UINT32)std::min<size_t>(64, need_src - 1);
+			want = need_src - backfill;
 		}
 		const size_t got = owner_->pull(src.data(), want);
-		if (got < need_src)
-			under_frames += (need_src - got);
+		/* 只有连“计划要取的量”都拿不到，才算真的欠载（补帧区不算） */
+		if (got < want)
+			under_frames += (want - got);
 
 		size_t used = 0;
 
@@ -357,6 +373,11 @@ void WasapiRender::threadMain()
 		if (passthru) {
 			/* 48k 设备：完全不经重采样，比特级直通 */
 			for (UINT32 i = 0; i < avail; ++i) {
+				if (i >= got && i < got + backfill && have_last_) {
+					/* 补帧区：重复末样本，保持连续，不制造静音空档 */
+					write_frame(i, last_l_, last_r_);
+					continue;
+				}
 				if (i < got) {
 					/* 轻微渐入，缓解丢帧后的硬切 */
 					float l = src[i * 2 + 0];
@@ -425,6 +446,23 @@ void WasapiRender::threadMain()
 			     (double)owner_->available() * 1000.0 / (double)mix_rate,
 			     (int)under_frames, (int)over_drop, (double)peak_out_,
 			     (int)clip_frames_);
+			if (under_frames > 0) {
+				clean_win_ = 0;
+				if (g_auto_extra_ms < 40) {
+					g_auto_extra_ms += 10;
+					blog(LOG_INFO,
+					     "[音频路由] 负载偏高（本窗口险情 %d 次），水位自动提到 %dms",
+					     (int)under_frames, g_prefill_ms + g_auto_extra_ms);
+				}
+			} else if (++clean_win_ >= 10) {
+				clean_win_ = 0;
+				if (g_auto_extra_ms > 0) {
+					g_auto_extra_ms -= 10;
+					blog(LOG_INFO,
+					     "[音频路由] 负载恢复稳定，水位回落到 %dms",
+					     g_prefill_ms + g_auto_extra_ms);
+				}
+			}
 			under_frames = 0;
 			over_drop = 0;
 			peak_out_ = 0.f;
