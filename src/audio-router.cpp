@@ -261,8 +261,8 @@ void WasapiRender::threadMain()
 	}
 	if (valid_bits <= 0)
 		valid_bits = container * 8;
-	const double ratio = (double)mix_rate / (double)rate;
-	const bool passthru_hint = (rate == mix_rate);
+	const double base_ratio = (double)mix_rate / (double)rate;
+	double ratio = base_ratio;
 
 	std::vector<float> src;
 	/* 启动填充阶段不算“险情”，否则刚起来就把水位顶到最高 */
@@ -283,7 +283,7 @@ void WasapiRender::threadMain()
 		blog(LOG_INFO,
 		     "[音频路由] 轨道固定延时 ≈ %dms（预填充 %d + 设备缓冲 %d + 混音块 %d）%s",
 		     lvl_ms + dev_ms + blk_ms, lvl_ms, dev_ms, blk_ms,
-		     passthru_hint ? "直通" : "重采样");
+		     (rate == mix_rate) ? "直通(无损)" : "插值换算");
 	}
 
 	while (!stop_flag_.load()) {
@@ -299,28 +299,25 @@ void WasapiRender::threadMain()
 		if (FAILED(render_->GetBuffer(avail, &buf)) || !buf)
 			break;
 
-		/* 设备率与 OBS 混音率一致就完全直通（48k/44.1k/96k 都一样，比特级无损） */
-		const bool passthru = (rate == mix_rate);
-		const size_t need_src = passthru
+		/* 设备率与 OBS 一致时纯直写：样本一个都不改（严格无损）；
+		   不一致（如 44.1k 设备）才走插值换算 */
+		const bool direct = (rate == mix_rate);
+		const size_t need_src = direct
 						? (size_t)avail
-						: (size_t)std::ceil((avail + 2) * ratio) + 4;
+						: (size_t)std::ceil((avail + 2) * base_ratio) + 32;
 
 		/* pull() 取的是交织立体声，每帧 2 个 float，按 2 倍分配 */
 		src.resize((need_src + 2) * 2);
 
 		const uint64_t now_pre = os_gettime_ns();
-		/* 水位控制分两级：
-		   1) 精细：超目标 20ms 就每块多丢 1 帧（0.1%），抵消时钟漂移
-		   2) 粗调：涨过目标+120ms 说明精细补偿追不上，一次性回落到目标，
-		      否则延迟会一路涨到几百毫秒（实测涨到过 300ms） */
-		/* 每轮都重新读档位+自适应增量，否则运行中调整不会生效 */
+		/* 水位控制：平时靠比例微调（见下）缓慢收敛；
+		   只有堆到目标+125ms 以上才分次回拨，防止延迟无限增长 */
 		/* 设备块本身就有 22ms（1056 帧），水位低于一块时下一次取数很可能不够，
 		   got<avail 就会用末样本/静音补齐 —— 那就是听得到的爆音。
 		   所以给一个下限：水位不低于 30ms，用户的档位只在 30ms 之上生效 */
 		const int cur_lvl_ms =
 			std::max(g_prefill_ms + g_auto_extra_ms, 30);
 		const size_t target = (size_t)((double)mix_rate * cur_lvl_ms / 1000.0);
-		const size_t hi = target + (size_t)(mix_rate / 50);
 		const size_t cap = target + (size_t)(mix_rate / 8); /* +125ms */
 
 		size_t level = owner_->available();
@@ -349,23 +346,11 @@ void WasapiRender::threadMain()
 		if (warmed_ && level < (size_t)(mix_rate / 125))
 			++under_frames;
 
-		/* 反向补偿：水位明显低于目标就少取一段、用末样本补上，
-		   避免缓冲一路见底（见底就是断音/爆音） */
-		size_t want = need_src;
-		UINT32 backfill = 0;
-		if (level > hi) {
-			want = need_src + 1;
-			++over_drop;
-		} else if (level + (size_t)(mix_rate / 200) < target && need_src > 64) {
-			backfill = (UINT32)std::min<size_t>(64, need_src - 1);
-			want = need_src - backfill;
-		}
-		/* 丢帧/补帧都会在块边界造成波形硬切，听感就是"咔/滋滋"。
-		   发生补偿时用 16 个样本线性交叉淡化，把接缝抹平 */
-		const UINT32 xfade = ((level > hi || backfill > 0) && have_last_) ? 64 : 0;
+		/* 不做任何比例微调、不删不补：水位怎么漂都不管，
+		   只有超过目标+125ms 时才分次回拨一次（见上） */
+		const size_t want = need_src;
 		const size_t got = owner_->pull(src.data(), want);
-		/* 只有连“计划要取的量”都拿不到，才算真的欠载（补帧区不算）；
-		   启动填充阶段同样不计 */
+		/* 只有连“计划要取的量”都拿不到，才算真的欠载；启动阶段不计 */
 		if (got < want && warmed_)
 			under_frames += (want - got);
 
@@ -407,25 +392,15 @@ void WasapiRender::threadMain()
 			}
 		};
 
-		if (passthru) {
-			/* 48k 设备：完全不经重采样，比特级直通 */
+		if (direct) {
+			/* 纯直写：原样搬运，无损 */
 			for (UINT32 i = 0; i < avail; ++i) {
-				if (i >= got && i < got + backfill && have_last_) {
-					/* 补帧区：重复末样本，保持连续，不制造静音空档 */
-					write_frame(i, last_l_, last_r_);
-					continue;
-				}
 				if (i < got) {
-					/* 轻微渐入，缓解丢帧后的硬切 */
 					float l = src[i * 2 + 0];
 					float r = src[i * 2 + 1];
-					if (i < xfade) {
-						const float t = (float)(i + 1) / (float)xfade;
-						l = last_l_ + (l - last_l_) * t;
-						r = last_r_ + (r - last_r_) * t;
-					}
 					if (fade_in_ > 0) {
-						const float g = 1.f - (float)fade_in_ / 64.f;
+						const float g =
+							1.f - (float)fade_in_ / 64.f;
 						l *= g;
 						r *= g;
 						--fade_in_;
@@ -435,12 +410,11 @@ void WasapiRender::threadMain()
 					have_last_ = true;
 					write_frame(i, l, r);
 				} else {
-					/* 欠载：写静音，绝不重复末样本（那是嗡嗡声的来源） */
 					write_frame(i, 0.f, 0.f);
 				}
 			}
 		} else {
-			/* 其他采样率（44.1k/96k/192k…）：三次 Hermite 插值，优于线性 */
+			/* 其他采样率（44.1k/96k/192k…）：三次 Hermite 插值 */
 			for (UINT32 i = 0; i < avail; ++i) {
 				if (used >= got) {
 					write_frame(i, 0.f, 0.f);
