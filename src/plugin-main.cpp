@@ -132,11 +132,37 @@ static void set_source_active(const std::string &uuid, bool on)
 	obs_source_t *src = obs_get_source_by_uuid(uuid.c_str());
 	if (!src)
 		return;
-	if (on)
+	if (on) {
 		obs_source_inc_active(src);
-	else
+		blog(LOG_INFO, "[音频路由] 打开全局源：%s", obs_source_get_name(src));
+	} else {
 		obs_source_dec_active(src);
+		blog(LOG_INFO, "[音频路由] 关闭全局源：%s", obs_source_get_name(src));
+	}
 	obs_source_release(src);
+}
+
+/* 看门狗：确保开启中的全局源始终是活跃状态（切场景不再断音） */
+static void keep_globals_alive()
+{
+	std::vector<std::string> actives;
+	{
+		std::lock_guard<std::mutex> lk(g_mutex);
+		for (auto &e : g_globals)
+			if (e.active)
+				actives.push_back(e.uuid);
+	}
+	for (auto &u : actives) {
+		obs_source_t *src = obs_get_source_by_uuid(u.c_str());
+		if (!src)
+			continue;
+		if (!obs_source_active(src)) {
+			obs_source_inc_active(src);
+			blog(LOG_INFO, "[音频路由] 重新激活全局源：%s",
+			     obs_source_get_name(src));
+		}
+		obs_source_release(src);
+	}
 }
 
 static bool in_global_list(const std::string &uuid)
@@ -512,6 +538,7 @@ void RouterDock::build()
 	connect(timer, &QTimer::timeout, this, [this]() {
 		static int tick = 0;
 		register_all_source_hotkeys();
+		keep_globals_alive();
 		refreshGlobals();
 		if (++tick >= 30) {
 			tick = 0;
