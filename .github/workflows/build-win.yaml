@@ -1,0 +1,27 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        shell: pwsh
+        run: cmake --preset windows-ci-x64
+      - name: Build
+        shell: pwsh
+        run: cmake --build --preset windows-x64 --config RelWithDebInfo --parallel
+      - name: Install
+        shell: pwsh
+        run: cmake --install build_x64 --prefix "${{ github.workspace }}\release\RelWithDebInfo" --config RelWithDebInfo
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path "${{ github.workspace }}\release\RelWithDebInfo\*" -DestinationPath "${{ github.workspace }}\release\obs-audio-router-windows-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-audio-router-windows-x64
+          path: release/obs-audio-router-windows-x64.zip
+          if-no-files-found: error
