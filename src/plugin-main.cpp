@@ -34,9 +34,6 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-audio-router", "zh-CN")
 static obs_data_t *g_config = nullptr;
 static const char *kConfig = "config.json";
 
-/* 面板开/关状态：由用户点关闭或从菜单勾选引起，OBS 退出时不参与统计 */
-static bool g_dock_open = true;
-static bool g_shutting_down = false;
 
 static void save_config()
 {
@@ -55,7 +52,6 @@ static void save_config()
 	}
 	obs_data_set_array(g_config, "tracks", tracks);
 	obs_data_set_int(g_config, "prefill", AudioRouter::instance().prefillMs());
-	obs_data_set_bool(g_config, "dock_open", g_dock_open);
 	obs_data_array_release(tracks);
 
 	char *path = obs_module_config_path(kConfig);
@@ -348,59 +344,18 @@ static void createDock()
 	g_dock = new RouterDock(nullptr);
 	obs_frontend_add_dock_by_id("obs_audio_router_dock", "音频路由", g_dock);
 
-	/* 只用"显示/不显示"控制，绝不改停靠位置：
-	   上次勾了就以原来的形态（悬浮小窗）出现，上次关着就不出现 */
-	if (obs_data_has_user_value(g_config, "dock_open"))
-		g_dock_open = obs_data_get_bool(g_config, "dock_open");
-
-	auto apply_state = []() {
-		if (!g_dock)
-			return;
-		QWidget *pw = g_dock->parentWidget();
-		QDockWidget *dw = qobject_cast<QDockWidget *>(pw);
-		if (!dw)
-			return;
-		if (g_dock_open)
-			dw->show();
-		else
-			dw->hide();
-	};
-	/* OBS 有时会在几百毫秒后又恢复一次布局，补打两轮确保状态落地 */
-	for (int ms : {300, 1200, 2400})
-		QTimer::singleShot(ms, apply_state);
-
-	QTimer::singleShot(300, []() {
-		if (!g_dock)
-			return;
-		QWidget *pw = g_dock->parentWidget();
-		QDockWidget *dw = qobject_cast<QDockWidget *>(pw);
-		blog(LOG_INFO, "[音频路由] 面板：停靠窗=%p 上次开着=%d 浮动=%d",
-		     (void *)dw, g_dock_open ? 1 : 0,
-		     dw && dw->isFloating() ? 1 : 0);
-		if (!dw)
-			return;
-		/* 用户之后手动关/开，立刻记下来 */
-		QObject::connect(dw, &QDockWidget::visibilityChanged, dw,
-				 [](bool v) {
-					 if (g_shutting_down)
-						 return;
-					 if (g_dock_open == v)
-						 return;
-					 g_dock_open = v;
-					 save_config();
-				 });
-	});
+	/* 面板的开/关、悬浮位置、尺寸全部交给 OBS 自己记（user.ini 的 DockState），
+	   插件不参与显示逻辑，避免出现浮动小窗、强制停靠之类的副作用 */
 }
 
 static void on_frontend(enum obs_frontend_event ev, void *data)
 {
 	UNUSED_PARAMETER(data);
 	switch (ev) {
-	case OBS_FRONTEND_EVENT_EXIT:
-		g_shutting_down = true;
-		break;
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
-		createDock();
+		/* 兜底：万一模块加载阶段注册失败，这里补一次 */
+		if (!g_dock)
+			createDock();
 		load_tracks();
 		if (g_dock) {
 			int ms = AudioRouter::instance().prefillMs();
@@ -434,6 +389,9 @@ bool obs_module_load(void)
 	}
 	if (!g_config)
 		g_config = obs_data_create();
+
+	/* 必须在 OBS 还原停靠布局之前注册，否则 open/close/位置都不会被记住 */
+	createDock();
 
 	AudioRouter::instance().start();
 	obs_frontend_add_event_callback(on_frontend, nullptr);
