@@ -286,19 +286,26 @@ static void save_config()
 	obs_data_array_release(hks);
 
 	char *path = obs_module_config_path(kConfig);
-	if (path) {
-		struct dstr dir = {0};
-		dstr_copy(&dir, path);
-		char *slash = strrchr(dir.array, '/');
-		if (slash) {
-			dstr_left(&dir, (size_t)(slash - dir.array));
-			os_mkdirs(dir.array);
-		}
-		dstr_free(&dir);
-		obs_data_save_json_safe(g_config, path, "tmp", "bak");
-		blog(LOG_INFO, "[音频路由] 配置已保存：%s", path);
-		bfree(path);
+	if (!path)
+		return;
+
+	struct dstr dir = {0};
+	dstr_copy(&dir, path);
+	char *slash = strrchr(dir.array, '/');
+	if (!slash)
+		slash = strrchr(dir.array, '\\');
+	if (slash && slash > dir.array) {
+		dstr_left(&dir, (size_t)(slash - dir.array));
+		os_mkdirs(dir.array);
 	}
+	dstr_free(&dir);
+
+	bool ok = obs_data_save_json_safe(g_config, path, "tmp", "bak");
+	if (ok)
+		blog(LOG_INFO, "[音频路由] 配置已保存：%s", path);
+	else
+		blog(LOG_WARNING, "[音频路由] 配置保存失败：%s", path);
+	bfree(path);
 }
 
 static void load_tracks()
