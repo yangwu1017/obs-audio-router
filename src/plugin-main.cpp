@@ -2,6 +2,7 @@
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
+#include <media-io/audio-io.h>
 #include <util/bmem.h>
 #include <util/platform.h>
 #include <util/dstr.h>
@@ -145,11 +146,11 @@ struct FindCtx {
 	bool found;
 };
 
-static bool find_item_cb(obs_scene_t *scene, obs_source_t *source, void *param)
+static bool find_item_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
 {
 	UNUSED_PARAMETER(scene);
 	auto *c = static_cast<FindCtx *>(param);
-	if (source == c->target) {
+	if (item && obs_sceneitem_get_source(item) == c->target) {
 		c->found = true;
 		return false;
 	}
@@ -243,7 +244,7 @@ static void global_audio_cb(void *param, obs_source_t *source, const struct audi
 
 	static thread_local std::vector<float> buf;
 	const size_t frames = audio->frames;
-	const int spk = audio->speakers > 0 ? audio->speakers : 1;
+	const int spk = (int)audio_format_channels(audio->format);
 	buf.resize(frames * 2);
 	const float *c0 = reinterpret_cast<const float *>(audio->data[0]);
 	const float *c1 = audio->data[1] ? reinterpret_cast<const float *>(audio->data[1]) : nullptr;
