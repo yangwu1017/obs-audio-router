@@ -295,7 +295,7 @@ static void save_config()
 	if (!slash)
 		slash = strrchr(dir.array, '\\');
 	if (slash && slash > dir.array) {
-		dstr_left(&dir, (size_t)(slash - dir.array));
+		dstr_resize(&dir, (size_t)(slash - dir.array));
 		os_mkdirs(dir.array);
 	}
 	dstr_free(&dir);
