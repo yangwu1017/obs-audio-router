@@ -251,6 +251,8 @@ void WasapiRender::threadMain()
 	const bool passthru_hint = (rate == mix_rate);
 
 	std::vector<float> src;
+	/* 启动填充阶段不算“险情”，否则刚起来就把水位顶到最高 */
+	bool warmed_ = false;
 	const int lvl_ms = g_prefill_ms + g_auto_extra_ms;
 	const size_t prefill = (size_t)((double)mix_rate * lvl_ms / 1000.0);
 	{
@@ -295,7 +297,9 @@ void WasapiRender::threadMain()
 		   1) 精细：超目标 20ms 就每块多丢 1 帧（0.1%），抵消时钟漂移
 		   2) 粗调：涨过目标+120ms 说明精细补偿追不上，一次性回落到目标，
 		      否则延迟会一路涨到几百毫秒（实测涨到过 300ms） */
-		const size_t target = (size_t)((double)mix_rate * lvl_ms / 1000.0);
+		/* 每轮都重新读档位+自适应增量，否则运行中调整不会生效 */
+		const int cur_lvl_ms = g_prefill_ms + g_auto_extra_ms;
+		const size_t target = (size_t)((double)mix_rate * cur_lvl_ms / 1000.0);
 		const size_t hi = target + (size_t)(mix_rate / 50);
 		const size_t cap = target + (size_t)(mix_rate / 8); /* +125ms */
 
@@ -307,13 +311,15 @@ void WasapiRender::threadMain()
 			fade_in_ = 64;
 			blog(LOG_INFO,
 			     "[音频路由] 水位 %dms 过高，一次回落到 %dms（丢 %d 帧）",
-			     (int)(level * 1000 / mix_rate), lvl_ms, (int)excess);
+			     (int)(level * 1000 / mix_rate), cur_lvl_ms, (int)excess);
 			level = owner_->available();
 		}
 
 		/* 缓冲几乎见底（<8ms）记一次险情，用来触发自动抬高水位；
 		   这种“差一点就空”的情况原来的欠载计数抓不到，表现就是断音/爆音 */
-		if (level < (size_t)(mix_rate / 125))
+		if (!warmed_ && level >= (size_t)(mix_rate / 50))
+			warmed_ = true;
+		if (warmed_ && level < (size_t)(mix_rate / 125))
 			++under_frames;
 
 		/* 反向补偿：水位明显低于目标就少取一段、用末样本补上，
@@ -328,8 +334,9 @@ void WasapiRender::threadMain()
 			want = need_src - backfill;
 		}
 		const size_t got = owner_->pull(src.data(), want);
-		/* 只有连“计划要取的量”都拿不到，才算真的欠载（补帧区不算） */
-		if (got < want)
+		/* 只有连“计划要取的量”都拿不到，才算真的欠载（补帧区不算）；
+		   启动填充阶段同样不计 */
+		if (got < want && warmed_)
 			under_frames += (want - got);
 
 		size_t used = 0;
