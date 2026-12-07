@@ -267,7 +267,8 @@ void WasapiRender::threadMain()
 	std::vector<float> src;
 	/* 启动填充阶段不算“险情”，否则刚起来就把水位顶到最高 */
 	bool warmed_ = false;
-	const int lvl_ms = g_prefill_ms + g_auto_extra_ms;
+	/* 与运行期一致：水位下限 30ms（设备一块就 22ms，太低会补样本出爆音） */
+	const int lvl_ms = std::max(g_prefill_ms + g_auto_extra_ms, 30);
 	const size_t prefill = (size_t)((double)mix_rate * lvl_ms / 1000.0);
 	{
 		int guard = 0;
@@ -313,7 +314,11 @@ void WasapiRender::threadMain()
 		   2) 粗调：涨过目标+120ms 说明精细补偿追不上，一次性回落到目标，
 		      否则延迟会一路涨到几百毫秒（实测涨到过 300ms） */
 		/* 每轮都重新读档位+自适应增量，否则运行中调整不会生效 */
-		const int cur_lvl_ms = g_prefill_ms + g_auto_extra_ms;
+		/* 设备块本身就有 22ms（1056 帧），水位低于一块时下一次取数很可能不够，
+		   got<avail 就会用末样本/静音补齐 —— 那就是听得到的爆音。
+		   所以给一个下限：水位不低于 30ms，用户的档位只在 30ms 之上生效 */
+		const int cur_lvl_ms =
+			std::max(g_prefill_ms + g_auto_extra_ms, 30);
 		const size_t target = (size_t)((double)mix_rate * cur_lvl_ms / 1000.0);
 		const size_t hi = target + (size_t)(mix_rate / 50);
 		const size_t cap = target + (size_t)(mix_rate / 8); /* +125ms */
@@ -348,6 +353,9 @@ void WasapiRender::threadMain()
 			backfill = (UINT32)std::min<size_t>(64, need_src - 1);
 			want = need_src - backfill;
 		}
+		/* 丢帧/补帧都会在块边界造成波形硬切，听感就是"咔/滋滋"。
+		   发生补偿时用 16 个样本线性交叉淡化，把接缝抹平 */
+		const UINT32 xfade = ((level > hi || backfill > 0) && have_last_) ? 16 : 0;
 		const size_t got = owner_->pull(src.data(), want);
 		/* 只有连“计划要取的量”都拿不到，才算真的欠载（补帧区不算）；
 		   启动填充阶段同样不计 */
@@ -404,6 +412,11 @@ void WasapiRender::threadMain()
 					/* 轻微渐入，缓解丢帧后的硬切 */
 					float l = src[i * 2 + 0];
 					float r = src[i * 2 + 1];
+					if (i < xfade) {
+						const float t = (float)(i + 1) / (float)xfade;
+						l = last_l_ + (l - last_l_) * t;
+						r = last_r_ + (r - last_r_) * t;
+					}
 					if (fade_in_ > 0) {
 						const float g = 1.f - (float)fade_in_ / 64.f;
 						l *= g;
