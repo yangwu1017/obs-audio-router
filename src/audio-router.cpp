@@ -185,9 +185,11 @@ bool WasapiRender::openDevice()
 	if (!event_)
 		return false;
 
+	/* 向 WASAPI 申请的缓冲时长：与原生监听/音频监视器同量级（10ms），
+	   不额外抬延迟；太小会欠载，太大白加延迟 */
 	hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
 				 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-				 200000, 0, wfx_, nullptr);
+				 100000, 0, wfx_, nullptr);
 	if (FAILED(hr))
 		return false;
 	if (FAILED(client_->SetEventHandle(event_)))
@@ -285,12 +287,28 @@ void WasapiRender::threadMain()
 		/* pull() 取的是交织立体声，每帧 2 个 float，按 2 倍分配 */
 		src.resize((need_src + 2) * 2);
 
-		/* 时钟漂移补偿：只在水位超出 ±20ms 时每块多丢 1 帧（约 0.1%），
-		   比一次性丢一大段平滑得多，长期也不会漂到爆 */
-		const size_t target = (size_t)(mix_rate / 25); /* 目标 40ms */
-		const size_t hi = target + (size_t)(mix_rate / 100); /* 超 10ms 才补偿 */
+		/* 水位控制分两级：
+		   1) 精细：超目标 20ms 就每块多丢 1 帧（0.1%），抵消时钟漂移
+		   2) 粗调：涨过目标+120ms 说明精细补偿追不上，一次性回落到目标，
+		      否则延迟会一路涨到几百毫秒（实测涨到过 300ms） */
+		const size_t target = (size_t)((double)mix_rate * g_prefill_ms / 1000.0);
+		const size_t hi = target + (size_t)(mix_rate / 50);
+		const size_t cap = target + (size_t)(mix_rate / 8); /* +125ms */
+
+		size_t level = owner_->available();
+		if (level > cap) {
+			const size_t excess = level - target;
+			owner_->dropOld(excess);
+			over_drop += excess;
+			fade_in_ = 64;
+			blog(LOG_INFO,
+			     "[音频路由] 水位 %dms 过高，一次回落到 %dms（丢 %d 帧）",
+			     (int)(level * 1000 / mix_rate), g_prefill_ms, (int)excess);
+			level = owner_->available();
+		}
+
 		size_t want = need_src;
-		if (owner_->available() > hi) {
+		if (level > hi) {
 			want = need_src + 1;
 			++over_drop;
 		}
@@ -493,6 +511,16 @@ void TrackChain::setEnabled(bool e)
 		return;
 	if (device_id_.empty())
 		return;
+	/* 启动前清空缓冲：换档/换设备会重启轨道，旧残留音频不能带进新一次启动，
+	   否则几次切换就会把水位叠到几百毫秒（实测叠到 300ms） */
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		std::fill(ring_.begin(), ring_.end(), 0.f);
+		read_pos_ = 0;
+		write_pos_ = 0;
+		filled_ = 0;
+	}
+
 	enabled_ = true;
 	auto r = std::make_shared<WasapiRender>(this, device_id_);
 	if (!r->start()) {
