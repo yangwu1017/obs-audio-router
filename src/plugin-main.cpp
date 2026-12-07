@@ -3,6 +3,7 @@
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <media-io/audio-io.h>
+#include <util/vec2.h>
 #include <util/bmem.h>
 #include <util/platform.h>
 #include <util/dstr.h>
@@ -55,6 +56,7 @@ static obs_data_t *g_config = nullptr;
 static const char *kConfig = "config.json";
 
 static void save_config();
+
 static void global_enable(const std::string &uuid);
 static void global_toggle(const std::string &uuid);
 static void global_set_active(const std::string &uuid, bool on);
@@ -128,6 +130,96 @@ static void register_all_source_hotkeys()
 		nullptr);
 }
 
+/* ============ 全局源：把源注入所有场景，走原生混音进轨道 ============ */
+
+static const char *kInjectOwner = "audio_router_owner";
+
+struct CollectCtx {
+	const std::string *uuid;
+	std::vector<obs_sceneitem_t *> items;
+};
+
+static bool collect_inject_cb(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	UNUSED_PARAMETER(scene);
+	auto *c = static_cast<CollectCtx *>(param);
+	if (!item)
+		return true;
+	obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+	const char *owner = obs_data_get_string(ps, kInjectOwner);
+	if (owner && *c->uuid == owner) {
+		obs_sceneitem_addref(item);
+		c->items.push_back(item);
+	}
+	obs_data_release(ps);
+	return true;
+}
+
+/* 把源放进每个还没有它的场景（注入副本不可见、置底、带归属标记） */
+static int inject_into_all_scenes(const std::string &uuid)
+{
+	obs_source_t *src = obs_get_source_by_uuid(uuid.c_str());
+	if (!src)
+		return 0;
+	const char *name = obs_source_get_name(src);
+	obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	int added = 0;
+	for (size_t i = 0; i < scenes.sources.num; ++i) {
+		obs_scene_t *sc = obs_scene_from_source(scenes.sources.array[i]);
+		if (!sc)
+			continue;
+		if (obs_scene_find_source(sc, name))
+			continue; /* 这个场景里已经有它了 */
+		obs_sceneitem_t *item = obs_scene_add(sc, src);
+		if (!item)
+			continue;
+		obs_data_t *ps = obs_sceneitem_get_private_settings(item);
+		obs_data_set_string(ps, kInjectOwner, uuid.c_str());
+		obs_data_release(ps);
+		obs_sceneitem_set_visible(item, true);
+		obs_sceneitem_set_order(item, OBS_ORDER_MOVE_BOTTOM);
+		/* 缩到 0 保证画面上看不见，音频照常进混音 */
+		vec2 zero = {0.0f, 0.0f};
+		obs_sceneitem_set_scale(item, &zero);
+		obs_sceneitem_release(item);
+		++added;
+	}
+	obs_frontend_source_list_free(&scenes);
+	obs_source_release(src);
+	return added;
+}
+
+static int remove_from_all_scenes(const std::string &uuid)
+{
+	CollectCtx ctx{&uuid, {}};
+	obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	for (size_t i = 0; i < scenes.sources.num; ++i) {
+		obs_scene_t *sc = obs_scene_from_source(scenes.sources.array[i]);
+		if (sc)
+			obs_scene_enum_items(sc, collect_inject_cb, &ctx);
+	}
+	obs_frontend_source_list_free(&scenes);
+	for (auto *item : ctx.items)
+		obs_sceneitem_remove(item); /* 会释放我们持有的引用 */
+	return (int)ctx.items.size();
+}
+
+/* 兜底：某些场景的注入项被 OBS 清掉（新建场景、场景重载）就补回来 */
+static void ensure_injections()
+{
+	std::vector<std::string> actives;
+	{
+		std::lock_guard<std::recursive_mutex> lk(g_mutex);
+		for (auto &e : g_globals)
+			if (e.active)
+				actives.push_back(e.uuid);
+	}
+	for (auto &u : actives)
+		inject_into_all_scenes(u);
+}
+
 /* ========================= 全局源状态 ========================= */
 
 static void set_source_active(const std::string &uuid, bool on)
@@ -137,14 +229,14 @@ static void set_source_active(const std::string &uuid, bool on)
 		return;
 	if (on) {
 		obs_source_inc_active(src);
-		/* 关键：强制把源标记为“在混音里”，即使它不在当前场景 */
-		obs_source_set_audio_active(src, true);
-		blog(LOG_INFO, "[音频路由] 打开全局源：%s（已并入混音）",
-		     obs_source_get_name(src));
+		const int n = inject_into_all_scenes(uuid);
+		blog(LOG_INFO, "[音频路由] 全局源启用：%s，注入 %d 个场景",
+		     obs_source_get_name(src), n);
 	} else {
-		obs_source_set_audio_active(src, false);
+		const int n = remove_from_all_scenes(uuid);
 		obs_source_dec_active(src);
-		blog(LOG_INFO, "[音频路由] 关闭全局源：%s", obs_source_get_name(src));
+		blog(LOG_INFO, "[音频路由] 全局源关闭：%s，清理 %d 个场景注入",
+		     obs_source_get_name(src), n);
 	}
 	obs_source_release(src);
 }
@@ -168,9 +260,9 @@ static void keep_globals_alive()
 			blog(LOG_INFO, "[音频路由] 重新激活全局源：%s",
 			     obs_source_get_name(src));
 		}
-		obs_source_set_audio_active(src, true);
 		obs_source_release(src);
 	}
+	ensure_injections();
 }
 
 static bool in_global_list(const std::string &uuid)
@@ -344,6 +436,7 @@ static void save_config()
 
 static void load_tracks()
 {
+	blog(LOG_INFO, "[音频路由] 开始载入轨道配置");
 	obs_data_array_t *arr = obs_data_get_array(g_config, "tracks");
 	if (!arr)
 		return;
@@ -360,6 +453,7 @@ static void load_tracks()
 
 static void load_globals()
 {
+	int loaded = 0;
 	{
 		std::lock_guard<std::recursive_mutex> lk(g_mutex);
 		for (auto &e : g_globals)
@@ -387,12 +481,16 @@ static void load_globals()
 				std::lock_guard<std::recursive_mutex> lk(g_mutex);
 				g_globals.push_back(e);
 			}
+			++loaded;
+			blog(LOG_INFO, "[音频路由] 载入全局源：%s active=%d", name.c_str(),
+			     (int)active);
 			if (active)
 				set_source_active(uuid, true);
 		}
 		obs_data_release(o);
 	}
 	obs_data_array_release(arr);
+	blog(LOG_INFO, "[音频路由] 全局源共载入 %d 个", loaded);
 }
 
 /* ========================= 面板 ========================= */
@@ -402,6 +500,7 @@ public:
 	explicit RouterDock(QWidget *parent = nullptr) : QWidget(parent) { build(); }
 	void refreshDevices();
 	void refreshGlobals();
+	void ensureWide();
 
 	QComboBox *combo_[6] = {};
 	QCheckBox *enable_[6] = {};
@@ -413,6 +512,18 @@ private:
 };
 
 static RouterDock *g_dock = nullptr;
+
+/* 面板被 OBS 记住成很窄时，强制撑到能完整显示内容 */
+void RouterDock::ensureWide()
+{
+	const int need = 400;
+	if (width() < need)
+		resize(need, qMax(height(), 560));
+	if (auto *p = parentWidget()) {
+		if (p->width() < need)
+			p->resize(need, qMax(p->height(), 560));
+	}
+}
 
 static const char *kStyle = R"(
 QWidget#routerDock { background:#1e1e24; }
@@ -440,7 +551,7 @@ void RouterDock::build()
 {
 	setObjectName("routerDock");
 	setStyleSheet(kStyle);
-	setMinimumWidth(300);
+	setMinimumSize(400, 560);
 
 	auto *outer = new QVBoxLayout(this);
 	outer->setContentsMargins(0, 0, 0, 0);
@@ -463,7 +574,7 @@ void RouterDock::build()
 	auto *title = new QLabel("音频路由", content);
 	title->setObjectName("title");
 	root->addWidget(title);
-	auto *sub = new QLabel("轨道输出 · 全局音频源   v1.2.0", content);
+	auto *sub = new QLabel("轨道输出 · 全局音频源   v1.4.0", content);
 	sub->setObjectName("sub");
 	root->addWidget(sub);
 
@@ -569,7 +680,11 @@ void RouterDock::refreshDevices()
 	for (int i = 0; i < 6; ++i) {
 		if (!combo_[i])
 			continue;
-		QString keep = combo_[i]->currentData().toString();
+		/* 以输出链里真实的设备为准，否则重启后会显示成“未选择设备” */
+		QString keep = QString::fromStdString(
+			AudioRouter::instance().track(i).deviceId());
+		if (keep.isEmpty())
+			keep = combo_[i]->currentData().toString();
 		QSignalBlocker block(combo_[i]);
 		combo_[i]->clear();
 		combo_[i]->addItem("未选择设备", QString());
@@ -714,11 +829,13 @@ static void on_frontend(enum obs_frontend_event ev, void *data)
 		if (g_dock) {
 			g_dock->refreshDevices();
 			g_dock->refreshGlobals();
+			QTimer::singleShot(0, g_dock, [d = g_dock]() { d->ensureWide(); });
+			QTimer::singleShot(400, g_dock, [d = g_dock]() { d->ensureWide(); });
 		}
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
 	case OBS_FRONTEND_EVENT_TRANSITION_STOPPED:
-		/* 切场景后立刻把全局源重新并回混音，别等到定时器 */
+		/* 切场景后立刻刷新（in_scene 判定 + 保活） */
 		keep_globals_alive();
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
@@ -741,13 +858,16 @@ bool obs_module_load(void)
 
 	AudioRouter::instance().start();
 	obs_frontend_add_event_callback(on_frontend, nullptr);
-	blog(LOG_INFO, "[音频路由] 版本 v1.2.0 已加载");
+	blog(LOG_INFO, "[音频路由] 版本 v1.4.0 已加载");
 	return true;
 }
 
 void obs_module_unload(void)
 {
 	obs_frontend_remove_event_callback(on_frontend, nullptr);
+	for (auto &e : g_globals)
+		if (e.active)
+			remove_from_all_scenes(e.uuid);
 	save_config();
 	g_dock = nullptr;
 	AudioRouter::instance().stop();
