@@ -13,6 +13,7 @@
 #include <QComboBox>
 #include <QCheckBox>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QScrollArea>
 #include <QFrame>
 #include <QTimer>
@@ -99,6 +100,17 @@ public:
 	void refreshDevices();
 	void ensureWide();
 
+protected:
+	void showEvent(QShowEvent *e) override
+	{
+		QWidget::showEvent(e);
+		/* 每次显示面板时重新枚举一次，插拔设备无需重启 OBS */
+		if (combo_[0])
+			refreshDevices();
+		ensureWide();
+	}
+
+
 	QComboBox *combo_[6] = {};
 	QCheckBox *enable_[6] = {};
 
@@ -110,12 +122,13 @@ static RouterDock *g_dock = nullptr;
 
 void RouterDock::ensureWide()
 {
-	const int need = 420;
-	if (width() < need)
-		resize(need, qMax(height(), 480));
+	const int need_w = 420;
+	const int need_h = 360;
+	if (width() < need_w || height() < need_h)
+		resize(qMax(width(), need_w), qMax(height(), need_h));
 	if (auto *p = parentWidget()) {
-		if (p->width() < need)
-			p->resize(need, qMax(p->height(), 480));
+		if (p->width() < need_w || p->height() < need_h)
+			p->resize(qMax(p->width(), need_w), qMax(p->height(), need_h));
 	}
 }
 
@@ -125,22 +138,19 @@ QLabel#title { color:#eaeaee; font-size:15px; font-weight:600; }
 QLabel#sub { color:#7a7a86; font-size:11px; }
 QLabel#sec { color:#9a9aa6; font-size:11px; }
 QLabel#track { color:#c9c9d2; font-size:12px; }
-QLabel#hint { color:#686873; font-size:11px; }
 QComboBox { background:#1b1b21; border:1px solid #33333c; border-radius:6px; padding:4px 8px; color:#d7d7de; min-height:22px; }
 QComboBox::drop-down { border:0; width:18px; }
 QCheckBox { color:#c9c9d2; spacing:6px; }
 QCheckBox::indicator { width:13px; height:13px; border:1px solid #44444f; border-radius:3px; background:#24242b; }
 QCheckBox::indicator:checked { background:#43c97b; border-color:#43c97b; }
 QCheckBox::indicator:hover { border-color:#5a5a68; }
-QPushButton { background:#2c2c35; border:1px solid #373741; border-radius:6px; color:#b9b9c3; padding:5px 12px; }
-QPushButton:hover { background:#33333d; }
 )";
 
 void RouterDock::build()
 {
 	setObjectName("routerDock");
 	setStyleSheet(kStyle);
-	setMinimumSize(420, 420);
+	setMinimumSize(420, 330);
 
 	auto *outer = new QVBoxLayout(this);
 	outer->setContentsMargins(0, 0, 0, 0);
@@ -211,22 +221,7 @@ void RouterDock::build()
 		});
 	}
 
-	auto *hint = new QLabel(
-		QString::fromUtf8("在混音器里把源勾到某条轨道，这条轨道就把该轨混音送到所选设备；"
-				  "音量/静音仍由 OBS 混音器控制"),
-		content);
-	hint->setObjectName("hint");
-	hint->setWordWrap(true);
-	root->addWidget(hint);
-
-	auto *bottom = new QHBoxLayout();
-	auto *refresh = new QPushButton("刷新设备", content);
-	bottom->addStretch(1);
-	bottom->addWidget(refresh);
-	root->addLayout(bottom);
 	root->addStretch(1);
-
-	connect(refresh, &QPushButton::clicked, this, [this]() { refreshDevices(); });
 
 	refreshDevices();
 
