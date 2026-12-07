@@ -49,6 +49,10 @@ public:
 	void start();
 	void stop();
 
+	/* 预填充延时档位（毫秒），10/20/40；改档会重启已启用的轨道 */
+	void setPrefillMs(int ms);
+	int prefillMs() const;
+
 	std::vector<AudioDevice> enumerateDevices();
 
 	TrackChain &track(int idx) { return tracks_[idx]; } /* idx 0..5 */

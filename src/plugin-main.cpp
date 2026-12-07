@@ -48,6 +48,7 @@ static void save_config()
 		obs_data_release(t);
 	}
 	obs_data_set_array(g_config, "tracks", tracks);
+	obs_data_set_int(g_config, "prefill", AudioRouter::instance().prefillMs());
 	obs_data_array_release(tracks);
 
 	char *path = obs_module_config_path(kConfig);
@@ -75,6 +76,12 @@ static void save_config()
 
 static void load_tracks()
 {
+	{
+		int pf = (int)obs_data_get_int(g_config, "prefill");
+		if (pf >= 10 && pf <= 80)
+			AudioRouter::instance().setPrefillMs(pf);
+	}
+
 	obs_data_array_t *arr = obs_data_get_array(g_config, "tracks");
 	if (!arr)
 		return;
@@ -113,6 +120,7 @@ protected:
 
 	QComboBox *combo_[6] = {};
 	QCheckBox *enable_[6] = {};
+	QComboBox *lat_combo_ = nullptr;
 
 private:
 	void build();
@@ -174,9 +182,39 @@ void RouterDock::build()
 	title->setObjectName("title");
 	root->addWidget(title);
 
-	auto *sub = new QLabel("轨道输出 · 跟随 OBS 采样率自适应   v1.5.1", content);
+	auto *sub = new QLabel("轨道输出 · 跟随 OBS 采样率自适应   v1.5.2", content);
 	sub->setObjectName("sub");
 	root->addWidget(sub);
+
+	/* 延时档位：预填充越小延迟越低，越容易欠载 */
+	{
+		auto *row = new QHBoxLayout();
+		auto *lab = new QLabel("延时", content);
+		lab->setObjectName("track");
+		lab->setFixedWidth(42);
+		row->addWidget(lab);
+
+		auto *lat = new QComboBox(content);
+		lat->addItem("低（10ms）", 10);
+		lat->addItem("中（20ms，推荐）", 20);
+		lat->addItem("高（40ms，最稳）", 40);
+		lat->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+		lat->setMinimumContentsLength(8);
+		lat->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+		lat->setMinimumWidth(70);
+		int cur = lat->findData(AudioRouter::instance().prefillMs());
+		lat->setCurrentIndex(cur >= 0 ? cur : 1);
+		row->addWidget(lat, 1);
+		root->addLayout(row);
+
+		connect(lat, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+			[this, lat](int idx) {
+				int ms = lat->itemData(idx).toInt();
+				AudioRouter::instance().setPrefillMs(ms);
+				save_config();
+			});
+		lat_combo_ = lat;
+	}
 
 	auto *s1 = new QLabel("轨道输出", content);
 	s1->setObjectName("sec");
@@ -287,6 +325,13 @@ static void on_frontend(enum obs_frontend_event ev, void *data)
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		createDock();
 		load_tracks();
+		if (g_dock && g_dock->lat_combo_) {
+			QSignalBlocker b(g_dock->lat_combo_);
+			int idx = g_dock->lat_combo_->findData(
+				AudioRouter::instance().prefillMs());
+			if (idx >= 0)
+				g_dock->lat_combo_->setCurrentIndex(idx);
+		}
 		if (g_dock) {
 			g_dock->refreshDevices();
 			QTimer::singleShot(0, g_dock, [d = g_dock]() { d->ensureWide(); });
@@ -310,7 +355,7 @@ bool obs_module_load(void)
 
 	AudioRouter::instance().start();
 	obs_frontend_add_event_callback(on_frontend, nullptr);
-	blog(LOG_INFO, "[音频路由] 版本 v1.5.1 已加载");
+	blog(LOG_INFO, "[音频路由] 版本 v1.5.2 已加载");
 	return true;
 }
 

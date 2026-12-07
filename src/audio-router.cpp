@@ -20,6 +20,8 @@
 
 /* OBS 全局音频采样率，start() 时读取，用来判断设备是否可比特级直通 */
 static int g_mix_rate = 48000;
+/* 预填充延时（毫秒），越小延迟越低、越容易欠载 */
+static int g_prefill_ms = 20;
 
 template<typename T> static void release_com(T *&p)
 {
@@ -241,13 +243,24 @@ void WasapiRender::threadMain()
 	if (valid_bits <= 0)
 		valid_bits = container * 8;
 	const double ratio = (double)mix_rate / (double)rate;
+	const bool passthru_hint = (rate == mix_rate);
 
 	std::vector<float> src;
-	const size_t prefill = (size_t)(mix_rate / 25); /* 约 40ms 预填充，与监听同量级 */
+	const size_t prefill = (size_t)((double)mix_rate * g_prefill_ms / 1000.0);
 	{
 		int guard = 0;
 		while (!stop_flag_.load() && owner_->available() < prefill && guard++ < 300)
 			Sleep(10);
+	}
+
+	/* 固定延时 = 预填充 + 设备缓冲 + 一个混音块（OBS 1024 帧） */
+	{
+		const int dev_ms = rate ? (int)(buffer_frames_ * 1000 / rate) : 0;
+		const int blk_ms = mix_rate ? (int)(1024 * 1000 / mix_rate) : 21;
+		blog(LOG_INFO,
+		     "[音频路由] 轨道固定延时 ≈ %dms（预填充 %d + 设备缓冲 %d + 混音块 %d）%s",
+		     g_prefill_ms + dev_ms + blk_ms, g_prefill_ms, dev_ms, blk_ms,
+		     passthru_hint ? "直通" : "重采样");
 	}
 
 	while (!stop_flag_.load()) {
@@ -580,6 +593,34 @@ void AudioRouter::start()
 	for (size_t i = 0; i < 6; ++i)
 		obs_add_raw_audio_callback(i, &conv, route_audio_callback, &tracks_[i]);
 	started_ = true;
+}
+
+void AudioRouter::setPrefillMs(int ms)
+{
+	if (ms < 10)
+		ms = 10;
+	if (ms > 80)
+		ms = 80;
+	if (g_prefill_ms == ms)
+		return;
+	g_prefill_ms = ms;
+	blog(LOG_INFO, "[音频路由] 预填充延时改为 %dms，重启已启用的轨道", ms);
+
+	/* 重建已启用的轨道，让新档位立即生效 */
+	for (int i = 0; i < 6; ++i) {
+		TrackChain &t = tracks_[i];
+		if (!t.enabled())
+			continue;
+		std::string dev = t.deviceId();
+		t.stop();
+		t.setDevice(dev);
+		t.setEnabled(true);
+	}
+}
+
+int AudioRouter::prefillMs() const
+{
+	return g_prefill_ms;
 }
 
 void AudioRouter::stop()
