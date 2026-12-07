@@ -568,8 +568,9 @@ void AudioRouter::start()
 	if (started_)
 		return;
 	/* 跟随 OBS 的全局音频采样率（48k / 44.1k 都可），不再写死 48k */
-	const audio_output_info *ai = audio_output_get_info();
-	g_mix_rate = (ai && ai->samples_per_sec > 0) ? (int)ai->samples_per_sec : 48000;
+	struct obs_audio_info aoi = {};
+	obs_get_audio_info(&aoi);
+	g_mix_rate = aoi.samples_per_sec > 0 ? (int)aoi.samples_per_sec : 48000;
 	blog(LOG_INFO, "[音频路由] OBS 混音采样率：%d Hz", g_mix_rate);
 
 	struct audio_convert_info conv = {};
