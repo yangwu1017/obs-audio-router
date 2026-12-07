@@ -18,6 +18,7 @@
 #include <QFrame>
 #include <QTimer>
 #include <QDockWidget>
+#include <QMainWindow>
 #include <QSignalBlocker>
 
 #include <cstring>
@@ -347,13 +348,14 @@ static void createDock()
 	g_dock = new RouterDock(nullptr);
 	obs_frontend_add_dock_by_id("obs_audio_router_dock", "音频路由", g_dock);
 
-	/* 上次是开着才显示、上次关着就不显示；永远是"停靠"或"不显示"，
-	   绝不出现浮动小窗 */
-	QTimer::singleShot(300, []() {
-		if (!g_dock || !g_config)
+	/* 只用"显示/不显示"控制，绝不改停靠位置：
+	   上次勾了就以原来的形态（悬浮小窗）出现，上次关着就不出现 */
+	if (obs_data_has_user_value(g_config, "dock_open"))
+		g_dock_open = obs_data_get_bool(g_config, "dock_open");
+
+	auto apply_state = []() {
+		if (!g_dock)
 			return;
-		if (obs_data_has_user_value(g_config, "dock_open"))
-			g_dock_open = obs_data_get_bool(g_config, "dock_open");
 		QWidget *pw = g_dock->parentWidget();
 		QDockWidget *dw = qobject_cast<QDockWidget *>(pw);
 		if (!dw)
@@ -362,6 +364,21 @@ static void createDock()
 			dw->show();
 		else
 			dw->hide();
+	};
+	/* OBS 有时会在几百毫秒后又恢复一次布局，补打两轮确保状态落地 */
+	for (int ms : {300, 1200, 2400})
+		QTimer::singleShot(ms, apply_state);
+
+	QTimer::singleShot(300, []() {
+		if (!g_dock)
+			return;
+		QWidget *pw = g_dock->parentWidget();
+		QDockWidget *dw = qobject_cast<QDockWidget *>(pw);
+		blog(LOG_INFO, "[音频路由] 面板：停靠窗=%p 上次开着=%d 浮动=%d",
+		     (void *)dw, g_dock_open ? 1 : 0,
+		     dw && dw->isFloating() ? 1 : 0);
+		if (!dw)
+			return;
 		/* 用户之后手动关/开，立刻记下来 */
 		QObject::connect(dw, &QDockWidget::visibilityChanged, dw,
 				 [](bool v) {
