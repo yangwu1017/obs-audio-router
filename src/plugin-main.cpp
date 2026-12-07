@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QPushButton>
 #include <QListWidget>
+#include <QAbstractItemView>
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QSignalBlocker>
@@ -181,6 +182,7 @@ static void global_enable(const std::string &uuid)
 	}
 	set_source_active(uuid, true);
 	LOG("热键加入并打开全局输出：%s", name.c_str());
+	save_config();
 }
 
 /* 热键动作：开/关切换（不在列表时加入并打开） */
@@ -204,14 +206,21 @@ static void global_toggle(const std::string &uuid)
 
 static void global_set_active(const std::string &uuid, bool on)
 {
-	std::lock_guard<std::mutex> lk(g_mutex);
-	for (auto &e : g_globals) {
-		if (e.uuid != uuid)
-			continue;
-		e.active = on;
-		set_source_active(uuid, on);
-		break;
+	{
+		std::lock_guard<std::mutex> lk(g_mutex);
+		bool found = false;
+		for (auto &e : g_globals) {
+			if (e.uuid != uuid)
+				continue;
+			e.active = on;
+			set_source_active(uuid, on);
+			found = true;
+			break;
+		}
+		if (!found)
+			return;
 	}
+	save_config();
 }
 
 static void global_remove(const std::string &uuid)
@@ -227,6 +236,7 @@ static void global_remove(const std::string &uuid)
 		g_globals.erase(g_globals.begin() + i);
 		break;
 	}
+	save_config();
 }
 
 /* ========================= 配置读写 ========================= */
@@ -297,6 +307,13 @@ static void load_tracks()
 
 static void load_globals()
 {
+	{
+		std::lock_guard<std::mutex> lk(g_mutex);
+		for (auto &e : g_globals)
+			if (e.weak)
+				obs_weak_source_release(e.weak);
+		g_globals.clear();
+	}
 	obs_data_array_t *arr = obs_data_get_array(g_config, "globals");
 	if (!arr)
 		return;
@@ -353,7 +370,12 @@ QLabel#track { color:#c9c9d2; font-size:12px; }
 QLabel#hint { color:#686873; font-size:11px; }
 QComboBox { background:#1b1b21; border:1px solid #33333c; border-radius:6px; padding:4px 8px; color:#d7d7de; min-height:22px; }
 QComboBox::drop-down { border:0; width:18px; }
-QCheckBox { color:#c9c9d2; }
+QCheckBox { color:#c9c9d2; spacing:6px; }
+QCheckBox::indicator { width:13px; height:13px; border:1px solid #44444f; border-radius:3px; background:#24242b; }
+QCheckBox::indicator:checked { background:#43c97b; border-color:#43c97b; }
+QCheckBox::indicator:hover { border-color:#5a5a68; }
+QListWidget::item { background:transparent; border:0; }
+QListWidget::item:selected { background:transparent; }
 QPushButton { background:#2c2c35; border:1px solid #373741; border-radius:6px; color:#b9b9c3; padding:5px 12px; }
 QPushButton:hover { background:#33333d; }
 QListWidget { background:#26262d; border:0; border-radius:7px; padding:4px; }
@@ -374,7 +396,7 @@ void RouterDock::build()
 	auto *title = new QLabel("音频路由", this);
 	title->setObjectName("title");
 	root->addWidget(title);
-	auto *sub = new QLabel("轨道输出 · 全局音频源", this);
+	auto *sub = new QLabel("轨道输出 · 全局音频源   v1.0.2", this);
 	sub->setObjectName("sub");
 	root->addWidget(sub);
 
@@ -424,6 +446,8 @@ void RouterDock::build()
 	root->addWidget(s2);
 
 	list_ = new QListWidget(this);
+	list_->setSelectionMode(QAbstractItemView::NoSelection);
+	list_->setFocusPolicy(Qt::NoFocus);
 	list_->setMinimumHeight(90);
 	root->addWidget(list_);
 
@@ -453,8 +477,13 @@ void RouterDock::build()
 	auto *timer = new QTimer(this);
 	timer->setInterval(1200);
 	connect(timer, &QTimer::timeout, this, [this]() {
+		static int tick = 0;
 		register_all_source_hotkeys();
 		refreshGlobals();
+		if (++tick >= 30) {
+			tick = 0;
+			save_config();
+		}
 	});
 	timer->start();
 }
@@ -630,13 +659,6 @@ bool obs_module_load(void)
 
 	AudioRouter::instance().start();
 	obs_frontend_add_event_callback(on_frontend, nullptr);
-
-	if (obs_frontend_get_main_window()) {
-		createDock();
-		load_tracks();
-		load_globals();
-		register_all_source_hotkeys();
-	}
 	LOG("插件已加载");
 	return true;
 }
