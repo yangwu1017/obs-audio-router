@@ -119,7 +119,7 @@ public:
 
 	QComboBox *combo_[6] = {};
 	QCheckBox *enable_[6] = {};
-	QComboBox *lat_combo_ = nullptr;
+	QCheckBox *lat_row_[3] = {};
 
 private:
 	void build();
@@ -129,10 +129,20 @@ static RouterDock *g_dock = nullptr;
 
 void RouterDock::ensureWide()
 {
-	const int need_w = 420;
-	const int need_h = 360;
-	if (width() < need_w || height() < need_h)
-		resize(qMax(width(), need_w), qMax(height(), need_h));
+	/* 宽度要够放“轨道N + 设备名 + 启用”，高度按内容的实际需求给足，
+	   这样六条轨道一打开就全部显示，不用手动拉大 */
+	const int need_w = 400;
+	int need_h = 300;
+	if (auto *lay = layout()) {
+		const QSize hint = lay->sizeHint();
+		need_h = qMax(need_h, hint.height());
+	}
+
+	if (width() < need_w)
+		resize(need_w, qMax(height(), need_h));
+	else if (height() < need_h)
+		resize(width(), need_h);
+
 	if (auto *p = parentWidget()) {
 		if (p->width() < need_w || p->height() < need_h)
 			p->resize(qMax(p->width(), need_w), qMax(p->height(), need_h));
@@ -145,7 +155,7 @@ QLabel#title { color:#eaeaee; font-size:15px; font-weight:600; }
 QLabel#sub { color:#7a7a86; font-size:11px; }
 QLabel#sec { color:#9a9aa6; font-size:11px; }
 QLabel#track { color:#c9c9d2; font-size:12px; }
-QComboBox { background:#1b1b21; border:1px solid #33333c; border-radius:6px; padding:4px 8px; color:#d7d7de; min-height:22px; }
+QComboBox { background:#1b1b21; border:1px solid #33333c; border-radius:6px; padding:3px 8px; color:#d7d7de; min-height:20px; }
 QComboBox::drop-down { border:0; width:18px; }
 QCheckBox { color:#c9c9d2; spacing:6px; }
 QCheckBox::indicator { width:13px; height:13px; border:1px solid #44444f; border-radius:3px; background:#24242b; }
@@ -157,7 +167,7 @@ void RouterDock::build()
 {
 	setObjectName("routerDock");
 	setStyleSheet(kStyle);
-	setMinimumSize(420, 330);
+	setMinimumSize(400, 300);
 
 	auto *outer = new QVBoxLayout(this);
 	outer->setContentsMargins(0, 0, 0, 0);
@@ -181,38 +191,43 @@ void RouterDock::build()
 	title->setObjectName("title");
 	root->addWidget(title);
 
-	auto *sub = new QLabel("轨道输出 · 跟随 OBS 采样率自适应   v1.5.2", content);
-	sub->setObjectName("sub");
-	root->addWidget(sub);
-
-	/* 延时档位：预填充越小延迟越低，越容易欠载 */
+	/* 延时档位：三个互斥勾选，压成一行，越小延迟越低、越容易欠载 */
 	{
 		auto *row = new QHBoxLayout();
+		row->setSpacing(10);
 		auto *lab = new QLabel("延时", content);
 		lab->setObjectName("track");
 		lab->setFixedWidth(42);
 		row->addWidget(lab);
 
-		auto *lat = new QComboBox(content);
-		lat->addItem("低（10ms）", 10);
-		lat->addItem("中（20ms，推荐）", 20);
-		lat->addItem("高（40ms，最稳）", 40);
-		lat->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-		lat->setMinimumContentsLength(8);
-		lat->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-		lat->setMinimumWidth(70);
-		int cur = lat->findData(AudioRouter::instance().prefillMs());
-		lat->setCurrentIndex(cur >= 0 ? cur : 1);
-		row->addWidget(lat, 1);
+		int cur = AudioRouter::instance().prefillMs();
+		auto *c10 = new QCheckBox("低 10ms", content);
+		auto *c20 = new QCheckBox("中 20ms", content);
+		auto *c40 = new QCheckBox("高 40ms", content);
+		for (auto *c : {c10, c20, c40}) {
+			c->setAutoExclusive(true);
+			row->addWidget(c);
+		}
+		c10->setChecked(cur == 10);
+		c20->setChecked(cur == 20);
+		c40->setChecked(cur == 40);
+		row->addStretch(1);
 		root->addLayout(row);
 
-		connect(lat, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-			[this, lat](int idx) {
-				int ms = lat->itemData(idx).toInt();
+		for (auto *c : {c10, c20, c40}) {
+			connect(c, &QCheckBox::clicked, this, [this, c]() {
+				int ms = 20;
+				if (c->text().contains("10"))
+					ms = 10;
+				else if (c->text().contains("40"))
+					ms = 40;
 				AudioRouter::instance().setPrefillMs(ms);
 				save_config();
 			});
-		lat_combo_ = lat;
+		}
+		lat_row_[0] = c10;
+		lat_row_[1] = c20;
+		lat_row_[2] = c40;
 	}
 
 	auto *s1 = new QLabel("轨道输出", content);
@@ -257,8 +272,6 @@ void RouterDock::build()
 			save_config();
 		});
 	}
-
-	root->addStretch(1);
 
 	refreshDevices();
 
@@ -324,17 +337,22 @@ static void on_frontend(enum obs_frontend_event ev, void *data)
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 		createDock();
 		load_tracks();
-		if (g_dock && g_dock->lat_combo_) {
-			QSignalBlocker b(g_dock->lat_combo_);
-			int idx = g_dock->lat_combo_->findData(
-				AudioRouter::instance().prefillMs());
-			if (idx >= 0)
-				g_dock->lat_combo_->setCurrentIndex(idx);
+		if (g_dock) {
+			int ms = AudioRouter::instance().prefillMs();
+			for (auto *c : g_dock->lat_row_) {
+				if (!c)
+					continue;
+				QSignalBlocker b(c);
+				c->setChecked(ms == 10 ? c == g_dock->lat_row_[0]
+						       : ms == 40 ? c == g_dock->lat_row_[2]
+								  : c == g_dock->lat_row_[1]);
+			}
 		}
 		if (g_dock) {
 			g_dock->refreshDevices();
-			QTimer::singleShot(0, g_dock, [d = g_dock]() { d->ensureWide(); });
-			QTimer::singleShot(400, g_dock, [d = g_dock]() { d->ensureWide(); });
+			for (int ms : {0, 200, 500, 900})
+				QTimer::singleShot(ms, g_dock,
+						   [d = g_dock]() { d->ensureWide(); });
 		}
 		break;
 	default:
@@ -354,7 +372,7 @@ bool obs_module_load(void)
 
 	AudioRouter::instance().start();
 	obs_frontend_add_event_callback(on_frontend, nullptr);
-	blog(LOG_INFO, "[音频路由] 版本 v1.5.2 已加载");
+	blog(LOG_INFO, "[音频路由] 版本 v1.5.3 已加载");
 	return true;
 }
 
