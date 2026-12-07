@@ -357,6 +357,8 @@ QCheckBox { color:#c9c9d2; }
 QPushButton { background:#2c2c35; border:1px solid #373741; border-radius:6px; color:#b9b9c3; padding:5px 12px; }
 QPushButton:hover { background:#33333d; }
 QListWidget { background:#26262d; border:0; border-radius:7px; padding:4px; }
+QPushButton#delBtn { background:#33333c; color:#9a9aa6; border:0; border-radius:5px; padding:0; font-size:14px; }
+QPushButton#delBtn:hover { background:#4a3138; color:#ff6b6b; }
 )";
 
 void RouterDock::build()
@@ -528,7 +530,8 @@ void RouterDock::refreshGlobals()
 		});
 		h->addWidget(chk);
 		auto *del = new QPushButton("×", row);
-		del->setFixedWidth(26);
+		del->setObjectName("delBtn");
+		del->setFixedSize(26, 22);
 		connect(del, &QPushButton::clicked, this, [uuid = e.uuid]() {
 			global_remove(uuid);
 			if (g_dock)

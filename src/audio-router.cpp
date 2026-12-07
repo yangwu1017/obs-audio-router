@@ -211,7 +211,8 @@ void WasapiRender::threadMain()
 			break;
 
 		const size_t need_src = (size_t)std::ceil(avail * ratio) + 2;
-		src.resize(need_src);
+		/* pull() 取的是交织立体声，每帧 2 个 float，必须按 2 倍分配 */
+		src.resize(need_src * 2);
 		const size_t got = owner_->pull(src.data(), need_src);
 
 		size_t used = 0;
