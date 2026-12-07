@@ -104,7 +104,14 @@ private:
 	UINT32 buffer_frames_ = 0;
 
 	double pos_ = 0.0;
+	size_t under_frames = 0;
+	float peak_out_ = 0.f;
+	size_t clip_frames_ = 0;
+	int fade_in_ = 0;
+	size_t over_drop = 0;
+	uint64_t last_stat_ = 0;
 	float last_l_ = 0.f, last_r_ = 0.f;
+	float prev2_l_ = 0.f, prev2_r_ = 0.f;
 	bool have_last_ = false;
 };
 
@@ -154,6 +161,21 @@ bool WasapiRender::openDevice()
 	if (FAILED(hr) || !wfx_)
 		return false;
 
+	{
+		int valid = (int)wfx_->wBitsPerSample;
+		if (wfx_->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+			const WAVEFORMATEXTENSIBLE *ex =
+				reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wfx_);
+			if (ex->Samples.wValidBitsPerSample)
+				valid = (int)ex->Samples.wValidBitsPerSample;
+		}
+		blog(LOG_INFO,
+		     "[音频路由] 设备格式：tag=0x%04X 通道=%d %d位(有效%d位) %dHz 块对齐=%d",
+		     (unsigned)wfx_->wFormatTag, (int)wfx_->nChannels,
+		     (int)wfx_->wBitsPerSample, valid, (int)wfx_->nSamplesPerSec,
+		     (int)wfx_->nBlockAlign);
+	}
+
 	event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	if (!event_)
 		return false;
@@ -174,6 +196,11 @@ bool WasapiRender::openDevice()
 
 	pos_ = 0.0;
 	have_last_ = false;
+	fade_in_ = 0;
+	under_frames = 0;
+	over_drop = 0;
+	peak_out_ = 0.f;
+	clip_frames_ = 0;
 	return true;
 }
 
@@ -196,6 +223,18 @@ void WasapiRender::threadMain()
 		 reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wfx_)->SubFormat ==
 			 KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
 	const int channels = wfx_->nChannels ? wfx_->nChannels : 2;
+	/* 每样本容器字节：按块对齐算，24-in-32 这类格式才不会错位 */
+	const int container =
+		wfx_->nBlockAlign && channels ? (int)(wfx_->nBlockAlign / channels) : 4;
+	int valid_bits = (int)wfx_->wBitsPerSample;
+	if (wfx_->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+		const WAVEFORMATEXTENSIBLE *ex =
+			reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wfx_);
+		if (ex->Samples.wValidBitsPerSample)
+			valid_bits = (int)ex->Samples.wValidBitsPerSample;
+	}
+	if (valid_bits <= 0)
+		valid_bits = container * 8;
 	const double ratio = 48000.0 / (double)rate;
 
 	std::vector<float> src;
@@ -219,45 +258,139 @@ void WasapiRender::threadMain()
 		if (FAILED(render_->GetBuffer(avail, &buf)) || !buf)
 			break;
 
-		const size_t need_src = (size_t)std::ceil(avail * ratio) + 2;
-		/* pull() 取的是交织立体声，每帧 2 个 float，必须按 2 倍分配 */
-		src.resize(need_src * 2);
-		/* 积压太多（时钟漂移）就丢掉一段，避免越积越多变成回声 */
-		if (owner_->available() > (size_t)(rate / 2))
-			owner_->dropOld(owner_->available() - (size_t)(rate / 8));
+		const bool passthru = (rate == 48000);
+		const size_t need_src = passthru
+						? (size_t)avail
+						: (size_t)std::ceil((avail + 2) * ratio) + 4;
+
+		/* pull() 取的是交织立体声，每帧 2 个 float，按 2 倍分配 */
+		src.resize(need_src * 2 + 8);
+		/* 积压过多（时钟漂移）只回落到 ~60ms 水位，减少一次丢太多造成的爆音 */
+		const size_t keep_low = (size_t)(rate / 16);
+		if (owner_->available() > (size_t)(rate / 3)) {
+			const size_t excess = owner_->available() - keep_low;
+			owner_->dropOld(excess);
+			over_drop += excess;
+			fade_in_ = 64; /* 丢帧后 64 帧渐入，避免硬切爆音 */
+		}
 		const size_t got = owner_->pull(src.data(), need_src);
+		if (got < need_src)
+			under_frames += (need_src - got);
 
 		size_t used = 0;
-		for (UINT32 i = 0; i < avail; ++i) {
-			while (pos_ >= 1.0) {
-				pos_ -= 1.0;
-				if (used < got) {
-					last_l_ = src[used * 2 + 0];
-					last_r_ = src[used * 2 + 1];
-					have_last_ = true;
-					++used;
+
+		auto write_frame = [&](UINT32 i, float l, float r) {
+			BYTE *frame = buf + (size_t)i * (size_t)wfx_->nBlockAlign;
+			for (int c = 0; c < channels; ++c) {
+				float v = (c == 0) ? l : (c == 1 ? r : 0.f);
+				/* 软限幅：超幅不硬切，避免高频破音；同时记录真实电平 */
+				const float a = fabsf(v);
+				if (a > peak_out_)
+					peak_out_ = a;
+				if (a > 1.f) {
+					++clip_frames_;
+					const float over = a - 1.f;
+					const float soft = 1.f - 1.f / (1.f + over * 2.f);
+					v = v > 0.f ? soft : -soft;
+				}
+				BYTE *dst = frame + (size_t)c * (size_t)container;
+				if (is_float && container == 4) {
+					*(float *)dst = v;
+				} else if (container == 2) {
+					*(int16_t *)dst = (int16_t)(v * 32767.f);
+				} else if (container == 3) {
+					int32_t sv = (int32_t)(v * 8388607.f);
+					dst[0] = (BYTE)(sv & 0xFF);
+					dst[1] = (BYTE)((sv >> 8) & 0xFF);
+					dst[2] = (BYTE)((sv >> 16) & 0xFF);
+				} else if (container == 4) {
+					/* 整型 32 位容器：按有效位缩放后左对齐（24-in-32 必须这样写） */
+					const float scale = (float)(1u << (valid_bits - 1));
+					int32_t sv = (int32_t)(v * scale);
+					const int shift = 32 - valid_bits;
+					if (shift > 0 && shift < 32)
+						sv = (int32_t)((uint32_t)sv << shift);
+					*(int32_t *)dst = sv;
 				}
 			}
-			float l = have_last_ ? last_l_ : 0.f;
-			float r = have_last_ ? last_r_ : 0.f;
-			pos_ += ratio;
+		};
 
-			if (is_float) {
-				float *o = reinterpret_cast<float *>(buf) + (size_t)i * channels;
-				o[0] = l;
-				for (int c = 1; c < channels; ++c)
-					o[c] = (c == 1) ? r : 0.f;
-			} else {
-				short *o = reinterpret_cast<short *>(buf) + (size_t)i * channels;
-				o[0] = (short)std::clamp((int)(l * 32767.f), -32768, 32767);
-				for (int c = 1; c < channels; ++c)
-					o[c] = (c == 1)
-						       ? (short)std::clamp((int)(r * 32767.f),
-									   -32768, 32767)
-						       : 0;
+		if (passthru) {
+			/* 48k 设备：完全不经重采样，比特级直通 */
+			for (UINT32 i = 0; i < avail; ++i) {
+				if (i < got) {
+					/* 轻微渐入，缓解丢帧后的硬切 */
+					float l = src[i * 2 + 0];
+					float r = src[i * 2 + 1];
+					if (fade_in_ > 0) {
+						const float g = 1.f - (float)fade_in_ / 64.f;
+						l *= g;
+						r *= g;
+						--fade_in_;
+					}
+					last_l_ = l;
+					last_r_ = r;
+					have_last_ = true;
+					write_frame(i, l, r);
+				} else {
+					/* 欠载：写静音，绝不重复末样本（那是嗡嗡声的来源） */
+					write_frame(i, 0.f, 0.f);
+				}
+			}
+		} else {
+			/* 其他采样率（44.1k/96k/192k…）：三次 Hermite 插值，优于线性 */
+			for (UINT32 i = 0; i < avail; ++i) {
+				if (used >= got) {
+					write_frame(i, 0.f, 0.f);
+					continue;
+				}
+				while (pos_ >= 1.0) {
+					pos_ -= 1.0;
+					prev2_l_ = last_l_;
+					prev2_r_ = last_r_;
+					if (used < got) {
+						last_l_ = src[used * 2 + 0];
+						last_r_ = src[used * 2 + 1];
+						have_last_ = true;
+						++used;
+					}
+				}
+				float l = last_l_, r = last_r_;
+				if (have_last_ && used + 1 < got) {
+					const float n1l = src[used * 2 + 0];
+					const float n1r = src[used * 2 + 1];
+					const float n2l = src[(used + 1) * 2 + 0];
+					const float n2r = src[(used + 1) * 2 + 1];
+					const double t = pos_;
+					auto h = [](float a, float b, float c, float d, double tt) {
+						const double t2 = tt * tt, t3 = t2 * tt;
+						return (float)(0.5 * ((2.f * b) +
+								      (-a + c) * tt +
+								      (2.f * a - 5.f * b + 4.f * c - d) * t2 +
+								      (-a + 3.f * b - 3.f * c + d) * t3));
+					};
+					l = h(prev2_l_, last_l_, n1l, n2l, t);
+					r = h(prev2_r_, last_r_, n1r, n2r, t);
+				}
+				pos_ += ratio;
+				write_frame(i, l, r);
 			}
 		}
 		render_->ReleaseBuffer(avail, 0);
+
+		uint64_t now = os_gettime_ns();
+		if (now - last_stat_ > 3000000000ULL) {
+			last_stat_ = now;
+			blog(LOG_INFO,
+			     "[音频路由] 设备侧：缓冲 %.0fms 欠载 %d 帧 丢帧 %d 峰值 %.2f 削波 %d 帧",
+			     (double)owner_->available() * 1000.0 / (double)rate,
+			     (int)under_frames, (int)over_drop, (double)peak_out_,
+			     (int)clip_frames_);
+			under_frames = 0;
+			over_drop = 0;
+			peak_out_ = 0.f;
+			clip_frames_ = 0;
+		}
 	}
 
 	closeDevice();
@@ -376,27 +509,42 @@ void route_audio_callback(void *param, size_t mix_idx, struct audio_data *data)
 	if (!chain || !data || !chain->enabled())
 		return;
 	const size_t frames = data->frames;
-	if (!frames || !data->data[0])
-		return;
-	if (chain->enabled()) {
-		static uint64_t last_log[6] = {};
-		uint64_t now = os_gettime_ns();
-		const size_t mi = mix_idx < 6 ? mix_idx : 0;
-		if (now - last_log[mi] > 3000000000ULL) {
-			last_log[mi] = now;
-			blog(LOG_INFO, "[音频路由] 轨道 %d 收到 %d 帧", (int)mi + 1,
-			     (int)frames);
+	const size_t mi = mix_idx < 6 ? mix_idx : 0;
+	if (!frames || !data->data[0]) {
+		static uint64_t last_log_empty[6] = {};
+		uint64_t now0 = os_gettime_ns();
+		if (now0 - last_log_empty[mi] > 3000000000ULL) {
+			last_log_empty[mi] = now0;
+			blog(LOG_INFO, "[音频路由] 轨道 %d 收到空帧！", (int)mi + 1);
 		}
+		return;
 	}
 	std::lock_guard<std::mutex> lk(g_scratch_mutex);
 	g_scratch.resize(frames * 2);
 	const float *l = reinterpret_cast<const float *>(data->data[0]);
 	const float *r = data->data[1] ? reinterpret_cast<const float *>(data->data[1]) : l;
+	float peak = 0.f;
 	for (size_t i = 0; i < frames; ++i) {
 		g_scratch[i * 2 + 0] = l[i];
 		g_scratch[i * 2 + 1] = r[i];
+		const float a0 = fabsf(l[i]);
+		const float a1 = fabsf(r[i]);
+		if (a0 > peak) peak = a0;
+		if (a1 > peak) peak = a1;
 	}
 	chain->push(g_scratch.data(), frames);
+	{
+		static uint64_t last_log[6] = {};
+		static float peak_acc[6] = {};
+		uint64_t now = os_gettime_ns();
+		if (peak > peak_acc[mi]) peak_acc[mi] = peak;
+		if (now - last_log[mi] > 3000000000ULL) {
+			last_log[mi] = now;
+			blog(LOG_INFO, "[音频路由] 轨道 %d 收到 %d 帧，峰值 %.3f",
+			     (int)mi + 1, (int)frames, peak_acc[mi]);
+			peak_acc[mi] = 0.f;
+		}
+	}
 }
 
 /* -------- AudioRouter -------- */
