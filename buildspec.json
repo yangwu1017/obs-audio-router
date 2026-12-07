@@ -31,7 +31,16 @@
             }
         }
     },
-    "platformConfig": {},
+    "platformConfig": {
+        "macos": {
+            "bundleId": "com.yangwu.obs-audio-router",
+            "codeSign": true,
+            "hardenedRuntime": true,
+            "entitlements": {
+                "allowJIT": false
+            }
+        }
+    },
     "name": "obs-audio-router",
     "displayName": "音频路由",
     "version": "1.0.0",
