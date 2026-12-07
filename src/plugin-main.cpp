@@ -18,6 +18,8 @@
 #include <QFrame>
 #include <QTimer>
 #include <QDockWidget>
+#include <QScreen>
+#include <QWindow>
 #include <QMainWindow>
 #include <QSignalBlocker>
 
@@ -33,6 +35,8 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-audio-router", "zh-CN")
 
 static obs_data_t *g_config = nullptr;
 static const char *kConfig = "config.json";
+/* 是否已经做过"首次摆位"，存进配置，避免每次启动都重新居中 */
+static bool g_panel_init = false;
 
 
 static void save_config()
@@ -52,6 +56,7 @@ static void save_config()
 	}
 	obs_data_set_array(g_config, "tracks", tracks);
 	obs_data_set_int(g_config, "prefill", AudioRouter::instance().prefillMs());
+	obs_data_set_bool(g_config, "panel_init", g_panel_init);
 	obs_data_array_release(tracks);
 
 	char *path = obs_module_config_path(kConfig);
@@ -350,6 +355,27 @@ static bool createDock()
 
 	/* 面板的开/关、悬浮位置、尺寸全部交给 OBS 自己记（user.ini 的 DockState），
 	   插件不参与显示逻辑，避免出现浮动小窗、强制停靠之类的副作用 */
+
+	/* 只有第一次安装（配置里没有 panel_init 标记）才把它摆到屏幕中间，
+	   之后一律交给 OBS 记住的位置，插件不再干预 */
+	if (!g_panel_init) {
+		g_panel_init = true;
+		QTimer::singleShot(400, []() {
+			if (!g_dock)
+				return;
+			QWidget *pw = g_dock->parentWidget();
+			QDockWidget *dw = qobject_cast<QDockWidget *>(pw);
+			if (!dw)
+				return;
+			if (!dw->isVisible())
+				return;
+			dw->setFloating(true);
+			QRect g = (dw->windowHandle() && dw->windowHandle()->screen())
+					  ? dw->windowHandle()->screen()->availableGeometry()
+					  : QRect(0, 0, 1920, 1080);
+			dw->move(g.center() - QPoint(dw->width() / 2, dw->height() / 2));
+		});
+	}
 	return true;
 }
 
@@ -394,6 +420,7 @@ bool obs_module_load(void)
 	}
 	if (!g_config)
 		g_config = obs_data_create();
+	g_panel_init = obs_data_has_user_value(g_config, "panel_init");
 
 	/* 尽早注册（主窗口已存在时），这样 OBS 才会把面板纳入自己的停靠布局记录；
 	   主窗口还没建好则留给 FINISHED_LOADING 兜底 */
