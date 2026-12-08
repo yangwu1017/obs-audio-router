@@ -184,16 +184,8 @@ void RouterDock::build()
 	outer->addWidget(scroll);
 
 	auto *root = new QVBoxLayout(content);
-	root->setContentsMargins(12, 10, 12, 10);
+	root->setContentsMargins(12, 8, 12, 8);
 	root->setSpacing(7);
-
-	auto *title = new QLabel("音频路由", content);
-	title->setObjectName("title");
-	root->addWidget(title);
-
-	auto *s1 = new QLabel("轨道输出", content);
-	s1->setObjectName("sec");
-	root->addWidget(s1);
 
 	AudioRouter &router = AudioRouter::instance();
 	for (int i = 0; i < 6; ++i) {
