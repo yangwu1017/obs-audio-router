@@ -17,11 +17,14 @@
 #include <propsys.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
+#include <avrt.h>
+
+#pragma comment(lib, "avrt.lib")
 
 /* OBS 全局音频采样率，start() 时读取，用来判断设备是否可比特级直通 */
 static int g_mix_rate = 48000;
 /* 预填充延时（毫秒），越小延迟越低、越容易欠载 */
-static int g_prefill_ms = 40;
+static int g_prefill_ms = 150;
 /* 负载自适应：检测到缓冲见底就自动抬高水位，最多 +40ms */
 static int g_auto_extra_ms = 0;
 
@@ -188,11 +191,10 @@ bool WasapiRender::openDevice()
 	if (!event_)
 		return false;
 
-	/* 设备缓冲 100ms：用来吸收"操作其他软件/切工作室模式"时的调度抖动，
-	   22ms 太薄，系统一忙就露出来 */
+	/* 设备缓冲 22ms：与 OBS 原生监听同量级；抖动靠环形缓冲垫吸收，不靠它 */
 	hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
 				 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
-				 1000000, 0, wfx_, nullptr);
+				 200000, 0, wfx_, nullptr);
 	if (FAILED(hr))
 		return false;
 	if (FAILED(client_->SetEventHandle(event_)))
@@ -218,6 +220,11 @@ void WasapiRender::threadMain()
 {
 	running_ = true;
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+	DWORD mm_task = 0;
+	HANDLE mm_handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mm_task);
+	if (mm_handle)
+		blog(LOG_INFO, "[音频路由] 写入线程已加入 Pro Audio 任务组（" AR_VERSION "）");
 
 	/* 设备打开失败（拔线/休眠/被独占）不退出线程，每 3 秒重试一次，
 	   插回来就自动恢复，不用重启 OBS */
@@ -504,6 +511,9 @@ void WasapiRender::threadMain()
 		for (int i = 0; i < 10 && !stop_flag_.load(); ++i)
 			Sleep(100);
 	}
+
+	if (mm_handle)
+		AvRevertMmThreadCharacteristics(mm_handle);
 
 	running_ = false;
 	CoUninitialize();
