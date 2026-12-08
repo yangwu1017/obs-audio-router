@@ -1,7 +1,7 @@
 #pragma once
 
 /* 版本号：每次编译改动都递增，方便在 OBS 日志里确认装的是哪一版 */
-#define AR_VERSION "v1.6.18"
+#define AR_VERSION "v1.6.19"
 
 #include <obs.h>
 
@@ -23,8 +23,6 @@ class WasapiRender;
 class TrackChain {
 public:
 	void push(const float *interleaved, size_t frames);
-	/* 回调线程调用：把这一块直接写进设备（不做任何补偿） */
-	void writeDirect(const float *interleaved, size_t frames);
 	/* 播放线程调用：取走最多 frames 帧，返回实际写入帧数 */
 	size_t pull(float *dst, size_t frames);
 	bool setDevice(const std::string &deviceId);

@@ -17,14 +17,11 @@
 #include <propsys.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
-#include <avrt.h>
-
-#pragma comment(lib, "avrt.lib")
 
 /* OBS 全局音频采样率，start() 时读取，用来判断设备是否可比特级直通 */
 static int g_mix_rate = 48000;
 /* 预填充延时（毫秒），越小延迟越低、越容易欠载 */
-static int g_prefill_ms = 20;
+static int g_prefill_ms = 40;
 /* 负载自适应：检测到缓冲见底就自动抬高水位，最多 +40ms */
 static int g_auto_extra_ms = 0;
 
@@ -84,9 +81,6 @@ public:
 		return true;
 	}
 
-	/* OBS 音频回调线程调用：原样写进设备，不做任何补偿 */
-	void writeDirect(const float *lr, size_t frames);
-
 	void stop()
 	{
 		stop_flag_ = true;
@@ -127,101 +121,7 @@ private:
 	float last_l_ = 0.f, last_r_ = 0.f;
 	float prev2_l_ = 0.f, prev2_r_ = 0.f;
 	bool have_last_ = false;
-
-	/* 直写用的格式信息与统计 */
-	std::mutex wmutex_;
-	int channels_ = 2;
-	int block_align_ = 8;
-	int container_ = 4;
-	int valid_bits_ = 32;
-	bool is_float_ = true;
-	UINT32 rate_ = 48000;
-	double acc_ = 0.0;
-	std::atomic<size_t> skip_blocks_{0};
-	std::atomic<uint64_t> wpeak_n_{0};
 };
-
-/* 直接把一块音频写进设备：不删、不补、不插值（同采样率时逐样本原样写）。
-   缓冲满了就丢掉这一块并计数，绝不为了凑数去改样本。 */
-void WasapiRender::writeDirect(const float *lr, size_t frames)
-{
-	if (!lr || !frames || !render_ || !client_ || !ready_.load())
-		return;
-	std::lock_guard<std::mutex> lk(wmutex_);
-
-	UINT32 pad = 0;
-	if (FAILED(client_->GetCurrentPadding(&pad)))
-		return;
-	const UINT32 room = buffer_frames_ > pad ? buffer_frames_ - pad : 0;
-
-	size_t out_n = frames;
-	const UINT32 mrate = (UINT32)(g_mix_rate > 0 ? g_mix_rate : 48000);
-	if (rate_ && rate_ != mrate)
-		out_n = (size_t)((double)frames * (double)rate_ / (double)mrate);
-	if (out_n == 0 || out_n > room) {
-		/* 放不下：整块丢弃，不计入音频（宁可丢一块，也不改样本） */
-		++skip_blocks_;
-		return;
-	}
-
-	BYTE *buf = nullptr;
-	if (FAILED(render_->GetBuffer((UINT32)out_n, &buf)) || !buf)
-		return;
-
-	const double step = (double)mrate / (double)(rate_ ? rate_ : mrate);
-	float peak = 0.f;
-	for (size_t i = 0; i < out_n; ++i) {
-		float l, r;
-		if (step <= 1.0000001 && step >= 0.9999999) {
-			const size_t idx = i < frames ? i : frames - 1;
-			l = lr[idx * 2 + 0];
-			r = lr[idx * 2 + 1];
-		} else {
-			const double fpos = (double)i * step;
-			size_t k = (size_t)fpos;
-			if (k >= frames)
-				k = frames - 1;
-			const size_t k2 = k + 1 < frames ? k + 1 : k;
-			const float t = (float)(fpos - (double)k);
-			l = lr[k * 2 + 0] + (lr[k2 * 2 + 0] - lr[k * 2 + 0]) * t;
-			r = lr[k * 2 + 1] + (lr[k2 * 2 + 1] - lr[k * 2 + 1]) * t;
-		}
-		const float a = std::max(fabsf(l), fabsf(r));
-		if (a > peak)
-			peak = a;
-		BYTE *frame = buf + i * (size_t)block_align_;
-		for (int c = 0; c < channels_; ++c) {
-			const float v = (c == 0) ? l : (c == 1 ? r : 0.f);
-			BYTE *dst = frame + (size_t)c * (size_t)container_;
-			if (is_float_ && container_ == 4) {
-				*(float *)dst = v;
-			} else if (container_ == 2) {
-				*(int16_t *)dst = (int16_t)(v * 32767.f);
-			} else if (container_ == 3) {
-				const int32_t sv = (int32_t)(v * 8388607.f);
-				dst[0] = (BYTE)(sv & 0xFF);
-				dst[1] = (BYTE)((sv >> 8) & 0xFF);
-				dst[2] = (BYTE)((sv >> 16) & 0xFF);
-			} else if (container_ == 4) {
-				const float scale = (float)(1u << (valid_bits_ - 1));
-				int32_t sv = (int32_t)(v * scale);
-				const int shift = 32 - valid_bits_;
-				if (shift > 0 && shift < 32)
-					sv = (int32_t)((uint32_t)sv << shift);
-				*(int32_t *)dst = sv;
-			}
-		}
-	}
-	render_->ReleaseBuffer((UINT32)out_n, 0);
-	wpeak_n_ = (uint64_t)(peak * 1000.f);
-
-	const uint64_t now = os_gettime_ns();
-	if (now - last_stat_ > 12000000000ULL) {
-		last_stat_ = now;
-		blog(LOG_INFO, "[音频路由] 底噪 %.2f 缓冲 %d/%d 帧 丢弃 %d 块",
-		     peak, (int)pad, (int)buffer_frames_, (int)skip_blocks_.load());
-	}
-}
 
 void WasapiRender::closeDevice()
 {
@@ -288,13 +188,14 @@ bool WasapiRender::openDevice()
 	if (!event_)
 		return false;
 
-	/* 向 WASAPI 申请的缓冲时长：与原生监听/音频监视器同量级（10ms），
-	   不额外抬延迟；太小会欠载，太大白加延迟 */
-	/* 100ms 设备缓冲：留出时钟差异的余量，由 Windows 音频引擎做采样率/时钟适配，
-	   我们只管把每一块原样写进去（同 Audio Monitor 的做法） */
-	hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST,
-				 1000000, 1000000, wfx_, nullptr);
+	/* 设备缓冲 100ms：用来吸收"操作其他软件/切工作室模式"时的调度抖动，
+	   22ms 太薄，系统一忙就露出来 */
+	hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
+				 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+				 1000000, 0, wfx_, nullptr);
 	if (FAILED(hr))
+		return false;
+	if (FAILED(client_->SetEventHandle(event_)))
 		return false;
 	if (FAILED(client_->GetBufferSize(&buffer_frames_)))
 		return false;
@@ -318,16 +219,6 @@ void WasapiRender::threadMain()
 	running_ = true;
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-	/* 向系统申请 "Pro Audio" 线程特性：系统繁忙（切软件、切工作室模式）时优先调度本线程，
-	   避免写入被拖延导致断音 */
-	DWORD mm_task = 0;
-	HANDLE mm_handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mm_task);
-	if (mm_handle) {
-		blog(LOG_INFO, "[音频路由] 写入线程已加入 Pro Audio 任务组（" AR_VERSION "）");
-	} else {
-		blog(LOG_WARNING, "[音频路由] 申请 Pro Audio 优先级失败，按普通线程运行");
-	}
-
 	/* 设备打开失败（拔线/休眠/被独占）不退出线程，每 3 秒重试一次，
 	   插回来就自动恢复，不用重启 OBS */
 	int retry_cnt = 0;
@@ -348,36 +239,271 @@ void WasapiRender::threadMain()
 		failed_ = false;
 		ready_ = true;
 
-	/* 通道/格式信息存下来，供"回调直写"使用 */
-	const int ch = wfx_->nChannels ? wfx_->nChannels : 2;
-	channels_ = ch;
-	block_align_ = wfx_->nBlockAlign ? wfx_->nBlockAlign : 4 * ch;
-	container_ = wfx_->nBlockAlign && ch ? (int)(wfx_->nBlockAlign / ch) : 4;
-	valid_bits_ = (int)wfx_->wBitsPerSample;
-	if (valid_bits_ <= 0)
-		valid_bits_ = container_ * 8;
-	is_float_ = (wfx_->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
-		    (wfx_->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-		     reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wfx_)->SubFormat ==
-			     KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
-	rate_ = wfx_->nSamplesPerSec ? wfx_->nSamplesPerSec : 48000;
+	const uint64_t t_start = os_gettime_ns();
+	const UINT32 rate = wfx_->nSamplesPerSec ? wfx_->nSamplesPerSec : 48000;
+	/* 本轨道在 OBS 里实际拿到的帧率（等于 OBS 的全局音频采样率） */
+	const UINT32 mix_rate = (UINT32)(g_mix_rate > 0 ? g_mix_rate : 48000);
+	const bool is_float =
+		(wfx_->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) ||
+		(wfx_->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+		 reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wfx_)->SubFormat ==
+			 KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+	const int channels = wfx_->nChannels ? wfx_->nChannels : 2;
+	/* 每样本容器字节：按块对齐算，24-in-32 这类格式才不会错位 */
+	const int container =
+		wfx_->nBlockAlign && channels ? (int)(wfx_->nBlockAlign / channels) : 4;
+	int valid_bits = (int)wfx_->wBitsPerSample;
+	if (wfx_->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+		const WAVEFORMATEXTENSIBLE *ex =
+			reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(wfx_);
+		if (ex->Samples.wValidBitsPerSample)
+			valid_bits = (int)ex->Samples.wValidBitsPerSample;
+	}
+	if (valid_bits <= 0)
+		valid_bits = container * 8;
+	const double base_ratio = (double)mix_rate / (double)rate;
+	double ratio = base_ratio;
 
-	/* 线程只负责把设备打开并保持；音频由 OBS 音频回调直接写入，
-	   时钟/采样率差异交给 Windows 音频引擎处理（与 Audio Monitor 相同的做法） */
-	while (!stop_flag_.load())
-		Sleep(20);
-
-	closeDevice();
-	ready_ = false;
-	if (stop_flag_.load())
-		break;
-	/* 运行中出错（设备被拔/独占/格式变化）：稍等后重新打开 */
-	for (int i = 0; i < 10 && !stop_flag_.load(); ++i)
-		Sleep(100);
+	std::vector<float> src;
+	/* 启动填充阶段不算“险情”，否则刚起来就把水位顶到最高 */
+	bool warmed_ = false;
+	/* 与运行期一致：水位下限 30ms（设备一块就 22ms，太低会补样本出爆音） */
+	const int lvl_ms = std::max(g_prefill_ms + g_auto_extra_ms, 30);
+	const size_t prefill = (size_t)((double)mix_rate * lvl_ms / 1000.0);
+	{
+		int guard = 0;
+		while (!stop_flag_.load() && owner_->available() < prefill && guard++ < 300)
+			Sleep(10);
 	}
 
-	if (mm_handle)
-		AvRevertMmThreadCharacteristics(mm_handle);
+	/* 固定延时 = 预填充 + 设备缓冲 + 一个混音块（OBS 1024 帧） */
+	{
+		const int dev_ms = rate ? (int)(buffer_frames_ * 1000 / rate) : 0;
+		const int blk_ms = mix_rate ? (int)(1024 * 1000 / mix_rate) : 21;
+		blog(LOG_INFO,
+		     "[音频路由] 轨道固定延时 ≈ %dms（预填充 %d + 设备缓冲 %d + 混音块 %d）%s",
+		     lvl_ms + dev_ms + blk_ms, lvl_ms, dev_ms, blk_ms,
+		     (rate == mix_rate) ? "直通(无损)" : "插值换算");
+	}
+
+	while (!stop_flag_.load()) {
+		if (WaitForSingleObject(event_, 20) != WAIT_OBJECT_0)
+			continue;
+		UINT32 padding = 0;
+		if (FAILED(client_->GetCurrentPadding(&padding)))
+			break;
+		if (padding >= buffer_frames_)
+			continue;
+		const UINT32 avail = buffer_frames_ - padding;
+		BYTE *buf = nullptr;
+		if (FAILED(render_->GetBuffer(avail, &buf)) || !buf)
+			break;
+
+		/* 设备率与 OBS 一致时纯直写：样本一个都不改（严格无损）；
+		   不一致（如 44.1k 设备）才走插值换算 */
+		const bool direct = (rate == mix_rate);
+		const size_t need_src = direct
+						? (size_t)avail
+						: (size_t)std::ceil((avail + 2) * base_ratio) + 32;
+
+		/* pull() 取的是交织立体声，每帧 2 个 float，按 2 倍分配 */
+		src.resize((need_src + 2) * 2);
+
+		const uint64_t now_pre = os_gettime_ns();
+		/* 水位控制：平时靠比例微调（见下）缓慢收敛；
+		   只有堆到目标+125ms 以上才分次回拨，防止延迟无限增长 */
+		/* 设备块本身就有 22ms（1056 帧），水位低于一块时下一次取数很可能不够，
+		   got<avail 就会用末样本/静音补齐 —— 那就是听得到的爆音。
+		   所以给一个下限：水位不低于 30ms，用户的档位只在 30ms 之上生效 */
+		const int cur_lvl_ms =
+			std::max(g_prefill_ms + g_auto_extra_ms, 30);
+		const size_t target = (size_t)((double)mix_rate * cur_lvl_ms / 1000.0);
+		const size_t cap = target + (size_t)(mix_rate / 8); /* +125ms */
+
+		size_t level = owner_->available();
+		if (level > cap) {
+			const size_t excess = level - target;
+			/* 每次最多丢 10ms，分几轮收回去；一次性抽掉上百毫秒会听成"咔" */
+			const size_t step_max = (size_t)(mix_rate / 100);
+			const size_t drop_now =
+				excess > step_max ? step_max : excess;
+			owner_->dropOld(drop_now);
+			over_drop += drop_now;
+			fade_in_ = 64;
+			static thread_local int warn_win = 0;
+			if (++warn_win % 4 == 1)
+				blog(LOG_INFO,
+				     "[音频路由] 水位 %dms 过高，分次回落到 %dms（本次丢 %d 帧）",
+				     (int)(level * 1000 / mix_rate), cur_lvl_ms,
+				     (int)drop_now);
+			level = owner_->available();
+		}
+
+		/* 缓冲几乎见底（<8ms）记一次险情，用来触发自动抬高水位；
+		   这种“差一点就空”的情况原来的欠载计数抓不到，表现就是断音/爆音 */
+		if (!warmed_ && now_pre - t_start > 3000000000ULL)
+			warmed_ = true;
+		if (warmed_ && level < (size_t)(mix_rate / 125))
+			++under_frames;
+
+		/* 不做任何比例微调、不删不补：水位怎么漂都不管，
+		   只有超过目标+125ms 时才分次回拨一次（见上） */
+		const size_t want = need_src;
+		const size_t got = owner_->pull(src.data(), want);
+		/* 只有连“计划要取的量”都拿不到，才算真的欠载；启动阶段不计 */
+		if (got < want && warmed_)
+			under_frames += (want - got);
+
+		size_t used = 0;
+
+		auto write_frame = [&](UINT32 i, float l, float r) {
+			BYTE *frame = buf + (size_t)i * (size_t)wfx_->nBlockAlign;
+			for (int c = 0; c < channels; ++c) {
+				float v = (c == 0) ? l : (c == 1 ? r : 0.f);
+				/* 软限幅：超幅不硬切，避免高频破音；同时记录真实电平 */
+				const float a = fabsf(v);
+				if (a > peak_out_)
+					peak_out_ = a;
+				if (a > 1.f) {
+					++clip_frames_;
+					const float over = a - 1.f;
+					const float soft = 1.f - 1.f / (1.f + over * 2.f);
+					v = v > 0.f ? soft : -soft;
+				}
+				BYTE *dst = frame + (size_t)c * (size_t)container;
+				if (is_float && container == 4) {
+					*(float *)dst = v;
+				} else if (container == 2) {
+					*(int16_t *)dst = (int16_t)(v * 32767.f);
+				} else if (container == 3) {
+					int32_t sv = (int32_t)(v * 8388607.f);
+					dst[0] = (BYTE)(sv & 0xFF);
+					dst[1] = (BYTE)((sv >> 8) & 0xFF);
+					dst[2] = (BYTE)((sv >> 16) & 0xFF);
+				} else if (container == 4) {
+					/* 整型 32 位容器：按有效位缩放后左对齐（24-in-32 必须这样写） */
+					const float scale = (float)(1u << (valid_bits - 1));
+					int32_t sv = (int32_t)(v * scale);
+					const int shift = 32 - valid_bits;
+					if (shift > 0 && shift < 32)
+						sv = (int32_t)((uint32_t)sv << shift);
+					*(int32_t *)dst = sv;
+				}
+			}
+		};
+
+		if (direct) {
+			/* 纯直写：原样搬运，无损 */
+			for (UINT32 i = 0; i < avail; ++i) {
+				if (i < got) {
+					float l = src[i * 2 + 0];
+					float r = src[i * 2 + 1];
+					if (fade_in_ > 0) {
+						const float g =
+							1.f - (float)fade_in_ / 64.f;
+						l *= g;
+						r *= g;
+						--fade_in_;
+					}
+					last_l_ = l;
+					last_r_ = r;
+					have_last_ = true;
+					write_frame(i, l, r);
+				} else {
+					write_frame(i, 0.f, 0.f);
+				}
+			}
+		} else {
+			/* 其他采样率（44.1k/96k/192k…）：三次 Hermite 插值 */
+			for (UINT32 i = 0; i < avail; ++i) {
+				if (used >= got) {
+					write_frame(i, 0.f, 0.f);
+					continue;
+				}
+				while (pos_ >= 1.0) {
+					pos_ -= 1.0;
+					prev2_l_ = last_l_;
+					prev2_r_ = last_r_;
+					if (used < got) {
+						last_l_ = src[used * 2 + 0];
+						last_r_ = src[used * 2 + 1];
+						have_last_ = true;
+						++used;
+					}
+				}
+				float l = last_l_, r = last_r_;
+				if (have_last_ && used + 1 < got) {
+					const float n1l = src[used * 2 + 0];
+					const float n1r = src[used * 2 + 1];
+					const float n2l = src[(used + 1) * 2 + 0];
+					const float n2r = src[(used + 1) * 2 + 1];
+					const double t = pos_;
+					auto h = [](float a, float b, float c, float d, double tt) {
+						const double t2 = tt * tt, t3 = t2 * tt;
+						return (float)(0.5 * ((2.f * b) +
+								      (-a + c) * tt +
+								      (2.f * a - 5.f * b + 4.f * c - d) * t2 +
+								      (-a + 3.f * b - 3.f * c + d) * t3));
+					};
+					l = h(prev2_l_, last_l_, n1l, n2l, t);
+					r = h(prev2_r_, last_r_, n1r, n2r, t);
+				}
+				pos_ += ratio;
+				write_frame(i, l, r);
+			}
+		}
+		render_->ReleaseBuffer(avail, 0);
+
+		uint64_t now = os_gettime_ns();
+		if (now - last_stat_ > 3000000000ULL) {
+			last_stat_ = now;
+			const bool anomaly = under_frames > 0 || clip_frames_ > 0;
+			static thread_local int quiet_win = 0;
+			/* 正常时每 12 秒打一行，有险情立刻打，避免刷屏 */
+			if (anomaly || ++quiet_win >= 4) {
+				quiet_win = 0;
+				blog(LOG_INFO,
+				     "[音频路由] 设备侧：缓冲 %.0fms 欠载 %d 帧 丢帧 %d 峰值 %.2f 削波 %d 帧",
+				     (double)owner_->available() * 1000.0 / (double)mix_rate,
+				     (int)under_frames, (int)over_drop, (double)peak_out_,
+				     (int)clip_frames_);
+			}
+			if (under_frames > 0) {
+				clean_win_ = 0;
+				if (g_auto_extra_ms < 40) {
+					g_auto_extra_ms += 10;
+					blog(LOG_INFO,
+					     "[音频路由] 负载偏高（本窗口险情 %d 次），水位自动提到 %dms（实际延时≈%dms）",
+					     (int)under_frames, g_prefill_ms + g_auto_extra_ms,
+					     g_prefill_ms + g_auto_extra_ms +
+						     (int)(buffer_frames_ * 1000 / rate) + 21);
+				}
+			} else if (++clean_win_ >= 10) {
+				clean_win_ = 0;
+				if (g_auto_extra_ms > 0) {
+					g_auto_extra_ms -= 10;
+					blog(LOG_INFO,
+					     "[音频路由] 负载恢复稳定，水位回落到 %dms（实际延时≈%dms）",
+					     g_prefill_ms + g_auto_extra_ms,
+					     g_prefill_ms + g_auto_extra_ms +
+						     (int)(buffer_frames_ * 1000 / rate) + 21);
+				}
+			}
+			under_frames = 0;
+			over_drop = 0;
+			peak_out_ = 0.f;
+			clip_frames_ = 0;
+		}
+	}
+
+		closeDevice();
+		ready_ = false;
+		if (stop_flag_.load())
+			break;
+		/* 运行中出错（设备被拔/独占/格式变化）：稍等后重新打开 */
+		for (int i = 0; i < 10 && !stop_flag_.load(); ++i)
+			Sleep(100);
+	}
 
 	running_ = false;
 	CoUninitialize();
@@ -388,10 +514,18 @@ static constexpr size_t kRingFrames = 48000 * 3; /* 3 秒缓冲 */
 
 void TrackChain::push(const float *interleaved, size_t frames)
 {
-	if (!interleaved || !frames || !enabled_.load())
-		return;
-	if (render_)
-		render_->writeDirect(interleaved, frames);
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (ring_.empty())
+		ring_.assign(kRingFrames * 2, 0.f);
+	for (size_t i = 0; i < frames; ++i) {
+		ring_[write_pos_ * 2 + 0] = interleaved[i * 2 + 0];
+		ring_[write_pos_ * 2 + 1] = interleaved[i * 2 + 1];
+		write_pos_ = (write_pos_ + 1) % kRingFrames;
+		if (filled_ < kRingFrames)
+			++filled_;
+		else
+			read_pos_ = (read_pos_ + 1) % kRingFrames;
+	}
 }
 
 size_t TrackChain::pull(float *dst, size_t frames)
