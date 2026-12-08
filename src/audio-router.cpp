@@ -17,6 +17,9 @@
 #include <propsys.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
+#include <avrt.h>
+
+#pragma comment(lib, "avrt.lib")
 
 /* OBS 全局音频采样率，start() 时读取，用来判断设备是否可比特级直通 */
 static int g_mix_rate = 48000;
@@ -315,6 +318,17 @@ void WasapiRender::threadMain()
 	running_ = true;
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
+	/* 向系统申请 "Pro Audio" 线程特性：系统繁忙（切软件、切工作室模式）时优先调度本线程，
+	   避免写入被拖延导致断音 */
+	DWORD mm_task = 0;
+	HANDLE mm_handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mm_task);
+	if (mm_handle) {
+		AvSetMmThreadPriority(mm_handle, AV_PRIORITY_CRITICAL);
+		blog(LOG_INFO, "[音频路由] 写入线程已申请 Pro Audio 优先级（" AR_VERSION "）");
+	} else {
+		blog(LOG_WARNING, "[音频路由] 申请 Pro Audio 优先级失败，按普通线程运行");
+	}
+
 	/* 设备打开失败（拔线/休眠/被独占）不退出线程，每 3 秒重试一次，
 	   插回来就自动恢复，不用重启 OBS */
 	int retry_cnt = 0;
@@ -362,6 +376,9 @@ void WasapiRender::threadMain()
 	for (int i = 0; i < 10 && !stop_flag_.load(); ++i)
 		Sleep(100);
 	}
+
+	if (mm_handle)
+		AvRevertMmThreadCharacteristics(mm_handle);
 
 	running_ = false;
 	CoUninitialize();
