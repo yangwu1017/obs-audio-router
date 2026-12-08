@@ -323,8 +323,7 @@ void WasapiRender::threadMain()
 	DWORD mm_task = 0;
 	HANDLE mm_handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mm_task);
 	if (mm_handle) {
-		AvSetMmThreadPriority(mm_handle, AV_PRIORITY_CRITICAL);
-		blog(LOG_INFO, "[音频路由] 写入线程已申请 Pro Audio 优先级（" AR_VERSION "）");
+		blog(LOG_INFO, "[音频路由] 写入线程已加入 Pro Audio 任务组（" AR_VERSION "）");
 	} else {
 		blog(LOG_WARNING, "[音频路由] 申请 Pro Audio 优先级失败，按普通线程运行");
 	}
